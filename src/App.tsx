@@ -179,7 +179,7 @@ export default function App() {
         onProbeMpServer={(overrideUrl): Promise<ServerProbeResult> =>
           engineRef.current
             ? engineRef.current.probeMultiplayerServer(overrideUrl)
-            : Promise.resolve({ reachable: false, multiplayer: false, targetUrl: '' })
+            : Promise.resolve({ reachable: false, multiplayer: false, mode: 'p2p', targetUrl: '' })
         }
         onClearMpNotice={() => setMpNotice(null)}
         onToggleStartSettings={setShowStartSettings}

@@ -1,4 +1,5 @@
 import { io, Socket } from 'socket.io-client';
+import { P2PRoomTransport } from './p2pRoom';
 import type {
   GameMode,
   LobbyRoomState,
@@ -15,6 +16,7 @@ const SERVER_URL_STORAGE_KEY = 'iron_sector_mp_url_v1';
 export interface ServerProbeResult {
   reachable: boolean;
   multiplayer: boolean;
+  mode: 'socketio' | 'p2p';
   platform?: string;
   targetUrl: string;
 }
@@ -81,6 +83,8 @@ export interface NetClientHandlers {
 
 export class MultiplayerClient {
   private socket: Socket | null = null;
+  private p2p: P2PRoomTransport | null = null;
+  private activeMode: 'socketio' | 'p2p' = 'socketio';
   private handlers: NetClientHandlers;
   private serverUrl: string;
 
@@ -90,10 +94,16 @@ export class MultiplayerClient {
   }
 
   public get id(): string {
+    if (this.activeMode === 'p2p') {
+      return this.p2p?.id ?? '';
+    }
     return this.socket?.id ?? '';
   }
 
   public get connected(): boolean {
+    if (this.activeMode === 'p2p') {
+      return Boolean(this.p2p?.connected);
+    }
     return Boolean(this.socket?.connected);
   }
 
@@ -144,7 +154,7 @@ export class MultiplayerClient {
     const base = target || (typeof window !== 'undefined' ? window.location.origin : '');
     const healthUrl = `${base}/api/health`;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3500);
+    const timer = window.setTimeout(() => controller.abort(), 3000);
 
     try {
       const resp = await fetch(healthUrl, {
@@ -153,27 +163,67 @@ export class MultiplayerClient {
         cache: 'no-store',
       });
       if (!resp.ok) {
-        return { reachable: false, multiplayer: false, targetUrl: target };
+        return {
+          reachable: false,
+          multiplayer: !target,
+          mode: target ? 'socketio' : 'p2p',
+          targetUrl: target,
+        };
       }
       const data = (await resp.json()) as {
         ok?: boolean;
         multiplayer?: boolean;
         platform?: string;
       };
+      const hasSocketIo = data.multiplayer !== false && Boolean(data.ok);
+      if (hasSocketIo) {
+        return {
+          reachable: true,
+          multiplayer: true,
+          mode: 'socketio',
+          platform: data.platform,
+          targetUrl: target,
+        };
+      }
+      // On serverless hosts like Vercel without a custom Socket.IO URL, fall back to WebRTC P2P
       return {
-        reachable: Boolean(data.ok),
-        multiplayer: data.multiplayer !== false && Boolean(data.ok),
+        reachable: true,
+        multiplayer: !target,
+        mode: target ? 'socketio' : 'p2p',
         platform: data.platform,
         targetUrl: target,
       };
     } catch {
-      return { reachable: false, multiplayer: false, targetUrl: target };
+      return {
+        reachable: false,
+        multiplayer: !target,
+        mode: target ? 'socketio' : 'p2p',
+        targetUrl: target,
+      };
     } finally {
       window.clearTimeout(timer);
     }
   }
 
-  private async ensureConnected(): Promise<Socket> {
+  private ensureP2P(): P2PRoomTransport {
+    if (this.socket) {
+      this.socket.disconnect();
+      this.socket = null;
+    }
+    if (!this.p2p) {
+      this.p2p = new P2PRoomTransport(this.handlers);
+    }
+    this.activeMode = 'p2p';
+    return this.p2p;
+  }
+
+  private async ensureSocketIO(): Promise<Socket> {
+    if (this.p2p) {
+      this.p2p.dispose();
+      this.p2p = null;
+    }
+    this.activeMode = 'socketio';
+
     if (this.socket && this.socket.connected) {
       return this.socket;
     }
@@ -181,14 +231,6 @@ export class MultiplayerClient {
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;
-    }
-
-    // Fast preflight check so Vercel serverless hosting gives an immediate clear message
-    const probe = await this.probeServerHealth();
-    if (probe.reachable && !probe.multiplayer) {
-      throw new Error(
-        'VERCEL_NO_WS'
-      );
     }
 
     const socket = this.serverUrl
@@ -252,21 +294,16 @@ export class MultiplayerClient {
     });
   }
 
-  private formatConnectError(err: unknown): string {
-    if (err instanceof Error && err.message === 'VERCEL_NO_WS') {
-      return 'Vercel does not run persistent Socket.IO servers. Enter your hosted Node server URL (Render/Railway/Fly.io) below or set VITE_MULTIPLAYER_URL.';
-    }
-    if (this.serverUrl) {
-      return `Could not reach multiplayer server at ${this.serverUrl}. Check that it is running.`;
-    }
-    return 'Could not connect to multiplayer server. If hosted on Vercel, configure a hosted Node server URL below.';
-  }
-
   public async createRoom(
     playerName: string
   ): Promise<{ ok: boolean; state?: LobbyRoomState; error?: string }> {
+    const probe = await this.probeServerHealth();
+    if (probe.mode === 'p2p') {
+      return this.ensureP2P().createRoom(playerName);
+    }
+
     try {
-      const sock = await this.ensureConnected();
+      const sock = await this.ensureSocketIO();
       return await new Promise((resolve) => {
         sock.emit(
           'room:create',
@@ -276,8 +313,14 @@ export class MultiplayerClient {
           }
         );
       });
-    } catch (err) {
-      return { ok: false, error: this.formatConnectError(err) };
+    } catch {
+      if (!this.serverUrl) {
+        return this.ensureP2P().createRoom(playerName);
+      }
+      return {
+        ok: false,
+        error: `Could not reach multiplayer server at ${this.serverUrl}.`,
+      };
     }
   }
 
@@ -290,8 +333,13 @@ export class MultiplayerClient {
     snapshot?: NetStateSnapshot;
     error?: string;
   }> {
+    const probe = await this.probeServerHealth();
+    if (probe.mode === 'p2p') {
+      return this.ensureP2P().joinRoom(code, playerName);
+    }
+
     try {
-      const sock = await this.ensureConnected();
+      const sock = await this.ensureSocketIO();
       return await new Promise((resolve) => {
         sock.emit(
           'room:join',
@@ -306,29 +354,55 @@ export class MultiplayerClient {
           }
         );
       });
-    } catch (err) {
-      return { ok: false, error: this.formatConnectError(err) };
+    } catch {
+      if (!this.serverUrl) {
+        return this.ensureP2P().joinRoom(code, playerName);
+      }
+      return {
+        ok: false,
+        error: `Could not reach multiplayer server at ${this.serverUrl}.`,
+      };
     }
   }
 
   public setRoomConfig(mode: GameMode, matchType: MatchType): void {
-    this.socket?.emit('room:config', { mode, matchType });
+    if (this.activeMode === 'p2p') {
+      this.p2p?.setRoomConfig(mode, matchType);
+    } else {
+      this.socket?.emit('room:config', { mode, matchType });
+    }
   }
 
   public setLoadout(loadout: [WeaponId, WeaponId]): void {
-    this.socket?.emit('room:loadout', { loadout });
+    if (this.activeMode === 'p2p') {
+      this.p2p?.setLoadout(loadout);
+    } else {
+      this.socket?.emit('room:loadout', { loadout });
+    }
   }
 
   public startMatch(): void {
-    this.socket?.emit('room:start');
+    if (this.activeMode === 'p2p') {
+      this.p2p?.startMatch();
+    } else {
+      this.socket?.emit('room:start');
+    }
   }
 
   public returnToLobby(): void {
-    this.socket?.emit('room:returnLobby');
+    if (this.activeMode === 'p2p') {
+      this.p2p?.returnToLobby();
+    } else {
+      this.socket?.emit('room:returnLobby');
+    }
   }
 
   public leaveRoom(): void {
-    this.socket?.emit('room:leave');
+    if (this.activeMode === 'p2p') {
+      this.p2p?.leaveRoom();
+    } else {
+      this.socket?.emit('room:leave');
+    }
   }
 
   public sendPose(
@@ -339,7 +413,11 @@ export class MultiplayerClient {
     pitch: number,
     reviveHeld: boolean
   ): void {
-    this.socket?.emit('player:pose', { x, y, z, yaw, pitch, reviveHeld });
+    if (this.activeMode === 'p2p') {
+      this.p2p?.sendPose(x, y, z, yaw, pitch, reviveHeld);
+    } else {
+      this.socket?.emit('player:pose', { x, y, z, yaw, pitch, reviveHeld });
+    }
   }
 
   public sendFire(
@@ -351,18 +429,34 @@ export class MultiplayerClient {
     dz: number,
     isAiming: boolean
   ): void {
-    this.socket?.emit('player:fire', { ox, oy, oz, dx, dy, dz, isAiming });
+    if (this.activeMode === 'p2p') {
+      this.p2p?.sendFire(ox, oy, oz, dx, dy, dz, isAiming);
+    } else {
+      this.socket?.emit('player:fire', { ox, oy, oz, dx, dy, dz, isAiming });
+    }
   }
 
   public sendSwitch(weaponId: WeaponId): void {
-    this.socket?.emit('player:switch', { weaponId });
+    if (this.activeMode === 'p2p') {
+      this.p2p?.sendSwitch(weaponId);
+    } else {
+      this.socket?.emit('player:switch', { weaponId });
+    }
   }
 
   public sendReload(): void {
-    this.socket?.emit('player:reload');
+    if (this.activeMode === 'p2p') {
+      this.p2p?.sendReload();
+    } else {
+      this.socket?.emit('player:reload');
+    }
   }
 
   public dispose(): void {
+    if (this.p2p) {
+      this.p2p.dispose();
+      this.p2p = null;
+    }
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;

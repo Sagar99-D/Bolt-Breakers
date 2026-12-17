@@ -293,9 +293,6 @@ function MultiplayerEntryScreen({
     void onProbeServer().then((res) => {
       if (!active) return;
       setProbe(res);
-      if (res.reachable && !res.multiplayer) {
-        setShowServerPanel(true);
-      }
     });
     return () => {
       active = false;
@@ -314,14 +311,14 @@ function MultiplayerEntryScreen({
     const res = await onProbeServer(saved.normalized);
     setBusy(null);
     setProbe(res);
-    if (res.multiplayer) {
-      setServerMsg('Connected! Multiplayer server is online and ready.');
-    } else if (res.reachable && !res.multiplayer) {
-      setServerMsg(
-        'That endpoint is running serverless without Socket.IO. Point to your Render/Railway/Cloud Run server URL.'
-      );
+    if (res.mode === 'socketio' && res.multiplayer) {
+      setServerMsg('Connected! Dedicated Socket.IO server is online and ready.');
+    } else if (!saved.normalized) {
+      setServerMsg('Switched back to automatic Serverless P2P / default server.');
     } else {
-      setServerMsg('Server did not respond at /api/health. Verify the URL and that the Node server is awake.');
+      setServerMsg(
+        'Server did not respond with Socket.IO multiplayer at /api/health. Clear URL to use Cloud P2P.'
+      );
     }
   };
 
@@ -333,9 +330,6 @@ function MultiplayerEntryScreen({
     setBusy(null);
     if (!res.ok) {
       setError(res.error ?? 'Unable to create room.');
-      if (res.error?.includes('Vercel')) {
-        setShowServerPanel(true);
-      }
     }
   };
 
@@ -352,14 +346,15 @@ function MultiplayerEntryScreen({
     setBusy(null);
     if (!res.ok) {
       setError(res.error ?? 'Unable to join room.');
-      if (res.error?.includes('Vercel')) {
-        setShowServerPanel(true);
-      }
     }
   };
 
-  const isVercelNoServer = Boolean(probe && probe.reachable && !probe.multiplayer);
   const alertMsg = error ?? notice;
+  const statusLabel = !probe
+    ? 'CHECKING...'
+    : probe.mode === 'p2p'
+      ? 'CLOUD P2P READY'
+      : 'SERVER ONLINE';
 
   return (
     <div className="fixed inset-0 flex flex-col justify-center overflow-y-auto bg-slate-950/76 p-6 sm:p-10">
@@ -378,18 +373,12 @@ function MultiplayerEntryScreen({
               type="button"
               onClick={() => setShowServerPanel((v) => !v)}
               className={`cursor-pointer border px-3.5 py-2 font-mono-hud text-xs font-bold tracking-wider uppercase ${
-                isVercelNoServer
-                  ? 'border-amber-400 bg-amber-950/60 text-amber-300'
-                  : probe?.multiplayer
-                    ? 'border-emerald-500/60 bg-emerald-950/40 text-emerald-300'
-                    : 'border-slate-700 bg-slate-900 text-slate-300'
+                probe?.multiplayer
+                  ? 'border-emerald-500/60 bg-emerald-950/40 text-emerald-300'
+                  : 'border-amber-400/70 bg-amber-950/50 text-amber-300'
               }`}
             >
-              {isVercelNoServer
-                ? 'SERVER SETUP NEEDED'
-                : probe?.multiplayer
-                  ? 'SERVER ONLINE'
-                  : 'SERVER URL'}
+              {statusLabel}
             </button>
             <button
               type="button"
@@ -401,20 +390,15 @@ function MultiplayerEntryScreen({
           </div>
         </div>
 
-        {(isVercelNoServer || showServerPanel) && (
-          <div className="mb-5 border border-amber-500/70 bg-slate-950/95 p-4">
-            <div className="mb-1 font-mono-hud text-xs font-bold tracking-wider text-amber-400 uppercase">
-              {isVercelNoServer
-                ? 'HOSTED ON VERCEL // EXTERNAL NODE SERVER REQUIRED'
-                : 'MULTIPLAYER SERVER ENDPOINT'}
+        {showServerPanel && (
+          <div className="mb-5 border border-slate-700 bg-slate-950/95 p-4">
+            <div className="mb-1 font-mono-hud text-xs font-bold tracking-wider text-sky-400 uppercase">
+              CONNECTION MODE // {probe?.mode === 'p2p' ? 'SERVERLESS CLOUD P2P (WEBRTC)' : 'DEDICATED SOCKET.IO'}
             </div>
             <p className="mb-3 text-xs leading-relaxed text-slate-300">
-              Vercel hosts static &amp; serverless apps and cannot run persistent Socket.IO game
-              rooms. Deploy <span className="font-mono-hud text-white">server.ts</span> on a Node
-              host (Render blueprint included in{' '}
-              <span className="font-mono-hud text-white">render.yaml</span>, or Railway/Fly.io),
-              then paste its URL below or set{' '}
-              <span className="font-mono-hud text-sky-300">VITE_MULTIPLAYER_URL</span> in Vercel.
+              {probe?.mode === 'p2p'
+                ? 'Running in automatic Serverless WebRTC mode — works directly on Vercel with zero external server required. Optionally paste a dedicated Node.js server URL below.'
+                : 'Connected to a dedicated Node.js + Socket.IO server. Clear or change the URL below at any time.'}
             </p>
             <div className="flex flex-wrap gap-2">
               <input
@@ -424,7 +408,7 @@ function MultiplayerEntryScreen({
                   setDraftUrl(e.target.value);
                   setServerMsg(null);
                 }}
-                placeholder="https://iron-sector-multiplayer.onrender.com"
+                placeholder="Optional: https://your-node-server.onrender.com"
                 className="min-w-[220px] flex-1 border border-slate-700 bg-slate-900 px-3 py-2 font-mono-hud text-xs text-white outline-none focus:border-amber-400"
               />
               <button
@@ -441,20 +425,16 @@ function MultiplayerEntryScreen({
                   onClick={() => {
                     setDraftUrl('');
                     onSetServerUrl('');
-                    setServerMsg('Cleared custom server URL.');
+                    setServerMsg('Switched back to default mode.');
                   }}
                   className="cursor-pointer border border-slate-700 bg-slate-900 px-3 py-2 font-mono-hud text-xs font-bold text-slate-300 uppercase hover:text-white"
                 >
-                  RESET
+                  USE AUTO
                 </button>
               )}
             </div>
             {serverMsg && (
-              <div
-                className={`mt-2 font-mono-hud text-[11px] font-bold ${
-                  probe?.multiplayer ? 'text-emerald-400' : 'text-amber-300'
-                }`}
-              >
+              <div className="mt-2 font-mono-hud text-[11px] font-bold text-emerald-400">
                 {serverMsg}
               </div>
             )}
