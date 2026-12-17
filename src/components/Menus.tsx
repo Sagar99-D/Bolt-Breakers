@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { ServerProbeResult } from '../game/netClient';
 import {
   DEATHMATCH_WIN_KILLS,
   GameMode,
@@ -19,6 +20,9 @@ interface MenusProps {
   lobby: LobbyRoomState | null;
   localPlayerId: string;
   mpNotice: string | null;
+  mpServerUrl: string;
+  onSetMpServerUrl: (url: string) => { ok: boolean; normalized: string; error?: string };
+  onProbeMpServer: (overrideUrl?: string) => Promise<ServerProbeResult>;
   onClearMpNotice: () => void;
   onToggleStartSettings: (open: boolean) => void;
   onUpdateSettings: (next: GameSettings) => void;
@@ -254,12 +258,18 @@ function LoadoutSelectScreen({
 
 function MultiplayerEntryScreen({
   notice,
+  serverUrl,
+  onSetServerUrl,
+  onProbeServer,
   onClearNotice,
   onCreateRoom,
   onJoinRoom,
   onBack,
 }: {
   notice: string | null;
+  serverUrl: string;
+  onSetServerUrl: (url: string) => { ok: boolean; normalized: string; error?: string };
+  onProbeServer: (overrideUrl?: string) => Promise<ServerProbeResult>;
   onClearNotice: () => void;
   onCreateRoom: (playerName: string) => Promise<{ ok: boolean; error?: string }>;
   onJoinRoom: (code: string, playerName: string) => Promise<{ ok: boolean; error?: string }>;
@@ -268,7 +278,52 @@ function MultiplayerEntryScreen({
   const [playerName, setPlayerName] = useState('OPERATOR');
   const [joinCode, setJoinCode] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<'create' | 'join' | null>(null);
+  const [busy, setBusy] = useState<'create' | 'join' | 'probe' | null>(null);
+  const [probe, setProbe] = useState<ServerProbeResult | null>(null);
+  const [showServerPanel, setShowServerPanel] = useState(false);
+  const [draftUrl, setDraftUrl] = useState(serverUrl);
+  const [serverMsg, setServerMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraftUrl(serverUrl);
+  }, [serverUrl]);
+
+  useEffect(() => {
+    let active = true;
+    void onProbeServer().then((res) => {
+      if (!active) return;
+      setProbe(res);
+      if (res.reachable && !res.multiplayer) {
+        setShowServerPanel(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [serverUrl, onProbeServer]);
+
+  const handleSaveServerUrl = async () => {
+    setServerMsg(null);
+    setError(null);
+    const saved = onSetServerUrl(draftUrl);
+    if (!saved.ok) {
+      setServerMsg(saved.error ?? 'Invalid server URL.');
+      return;
+    }
+    setBusy('probe');
+    const res = await onProbeServer(saved.normalized);
+    setBusy(null);
+    setProbe(res);
+    if (res.multiplayer) {
+      setServerMsg('Connected! Multiplayer server is online and ready.');
+    } else if (res.reachable && !res.multiplayer) {
+      setServerMsg(
+        'That endpoint is running serverless without Socket.IO. Point to your Render/Railway/Cloud Run server URL.'
+      );
+    } else {
+      setServerMsg('Server did not respond at /api/health. Verify the URL and that the Node server is awake.');
+    }
+  };
 
   const handleCreate = async () => {
     setError(null);
@@ -278,6 +333,9 @@ function MultiplayerEntryScreen({
     setBusy(null);
     if (!res.ok) {
       setError(res.error ?? 'Unable to create room.');
+      if (res.error?.includes('Vercel')) {
+        setShowServerPanel(true);
+      }
     }
   };
 
@@ -294,15 +352,19 @@ function MultiplayerEntryScreen({
     setBusy(null);
     if (!res.ok) {
       setError(res.error ?? 'Unable to join room.');
+      if (res.error?.includes('Vercel')) {
+        setShowServerPanel(true);
+      }
     }
   };
 
+  const isVercelNoServer = Boolean(probe && probe.reachable && !probe.multiplayer);
   const alertMsg = error ?? notice;
 
   return (
     <div className="fixed inset-0 flex flex-col justify-center overflow-y-auto bg-slate-950/76 p-6 sm:p-10">
       <div className="mx-auto w-full max-w-3xl">
-        <div className="mb-6 flex items-center justify-between">
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="font-mono-hud text-xs font-bold tracking-[0.24em] text-sky-400 uppercase">
               PRIVATE SQUAD NETWORK
@@ -311,14 +373,93 @@ function MultiplayerEntryScreen({
               ONLINE MULTIPLAYER
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={onBack}
-            className="cursor-pointer border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-bold tracking-widest text-slate-300 uppercase hover:border-slate-500 hover:text-white"
-          >
-            BACK
-          </button>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowServerPanel((v) => !v)}
+              className={`cursor-pointer border px-3.5 py-2 font-mono-hud text-xs font-bold tracking-wider uppercase ${
+                isVercelNoServer
+                  ? 'border-amber-400 bg-amber-950/60 text-amber-300'
+                  : probe?.multiplayer
+                    ? 'border-emerald-500/60 bg-emerald-950/40 text-emerald-300'
+                    : 'border-slate-700 bg-slate-900 text-slate-300'
+              }`}
+            >
+              {isVercelNoServer
+                ? 'SERVER SETUP NEEDED'
+                : probe?.multiplayer
+                  ? 'SERVER ONLINE'
+                  : 'SERVER URL'}
+            </button>
+            <button
+              type="button"
+              onClick={onBack}
+              className="cursor-pointer border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-bold tracking-widest text-slate-300 uppercase hover:border-slate-500 hover:text-white"
+            >
+              BACK
+            </button>
+          </div>
         </div>
+
+        {(isVercelNoServer || showServerPanel) && (
+          <div className="mb-5 border border-amber-500/70 bg-slate-950/95 p-4">
+            <div className="mb-1 font-mono-hud text-xs font-bold tracking-wider text-amber-400 uppercase">
+              {isVercelNoServer
+                ? 'HOSTED ON VERCEL // EXTERNAL NODE SERVER REQUIRED'
+                : 'MULTIPLAYER SERVER ENDPOINT'}
+            </div>
+            <p className="mb-3 text-xs leading-relaxed text-slate-300">
+              Vercel hosts static &amp; serverless apps and cannot run persistent Socket.IO game
+              rooms. Deploy <span className="font-mono-hud text-white">server.ts</span> on a Node
+              host (Render blueprint included in{' '}
+              <span className="font-mono-hud text-white">render.yaml</span>, or Railway/Fly.io),
+              then paste its URL below or set{' '}
+              <span className="font-mono-hud text-sky-300">VITE_MULTIPLAYER_URL</span> in Vercel.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="url"
+                value={draftUrl}
+                onChange={(e) => {
+                  setDraftUrl(e.target.value);
+                  setServerMsg(null);
+                }}
+                placeholder="https://iron-sector-multiplayer.onrender.com"
+                className="min-w-[220px] flex-1 border border-slate-700 bg-slate-900 px-3 py-2 font-mono-hud text-xs text-white outline-none focus:border-amber-400"
+              />
+              <button
+                type="button"
+                disabled={busy === 'probe'}
+                onClick={handleSaveServerUrl}
+                className="cursor-pointer bg-amber-500 px-4 py-2 font-mono-hud text-xs font-black tracking-wider text-slate-950 uppercase hover:bg-amber-400 disabled:opacity-60"
+              >
+                {busy === 'probe' ? 'CHECKING...' : 'SAVE & TEST'}
+              </button>
+              {serverUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftUrl('');
+                    onSetServerUrl('');
+                    setServerMsg('Cleared custom server URL.');
+                  }}
+                  className="cursor-pointer border border-slate-700 bg-slate-900 px-3 py-2 font-mono-hud text-xs font-bold text-slate-300 uppercase hover:text-white"
+                >
+                  RESET
+                </button>
+              )}
+            </div>
+            {serverMsg && (
+              <div
+                className={`mt-2 font-mono-hud text-[11px] font-bold ${
+                  probe?.multiplayer ? 'text-emerald-400' : 'text-amber-300'
+                }`}
+              >
+                {serverMsg}
+              </div>
+            )}
+          </div>
+        )}
 
         {alertMsg && (
           <div className="mb-5 border border-rose-500/80 bg-rose-950/85 px-4 py-3 font-mono-hud text-xs font-bold tracking-wider text-rose-200 uppercase">
@@ -413,6 +554,7 @@ function MultiplayerLobbyScreen({
   lobby,
   localPlayerId,
   notice,
+  serverUrl,
   onSetConfig,
   onSetLoadout,
   onStartMatch,
@@ -421,12 +563,13 @@ function MultiplayerLobbyScreen({
   lobby: LobbyRoomState;
   localPlayerId: string;
   notice: string | null;
+  serverUrl: string;
   onSetConfig: (mode: GameMode, matchType: MatchType) => void;
   onSetLoadout: (guns: [WeaponId, WeaponId]) => void;
   onStartMatch: () => void;
   onLeaveRoom: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<'code' | 'link' | null>(null);
   const me = lobby.players.find((p) => p.id === localPlayerId);
   const isHost = lobby.hostId === localPlayerId;
   const myLoadout: [WeaponId, WeaponId] = me?.loadout ?? ['rifle', 'shotgun'];
@@ -434,10 +577,24 @@ function MultiplayerLobbyScreen({
   const handleCopyCode = () => {
     try {
       void navigator.clipboard.writeText(lobby.code);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      setCopied('code');
+      window.setTimeout(() => setCopied(null), 1800);
     } catch {
       // ignore clipboard restriction
+    }
+  };
+
+  const handleCopyInviteLink = () => {
+    try {
+      const url = new URL(window.location.href);
+      if (serverUrl) {
+        url.searchParams.set('server', serverUrl);
+      }
+      void navigator.clipboard.writeText(url.toString());
+      setCopied('link');
+      window.setTimeout(() => setCopied(null), 1800);
+    } catch {
+      // ignore
     }
   };
 
@@ -463,8 +620,17 @@ function MultiplayerLobbyScreen({
               onClick={handleCopyCode}
               className="cursor-pointer border border-amber-500/70 bg-slate-900 px-3.5 py-1.5 font-mono-hud text-xs font-bold tracking-widest text-amber-300 uppercase hover:bg-amber-500 hover:text-slate-950"
             >
-              {copied ? 'COPIED!' : 'COPY CODE'}
+              {copied === 'code' ? 'COPIED!' : 'COPY CODE'}
             </button>
+            {serverUrl && (
+              <button
+                type="button"
+                onClick={handleCopyInviteLink}
+                className="cursor-pointer border border-sky-500/70 bg-slate-900 px-3.5 py-1.5 font-mono-hud text-xs font-bold tracking-widest text-sky-300 uppercase hover:bg-sky-500 hover:text-slate-950"
+              >
+                {copied === 'link' ? 'LINK COPIED!' : 'COPY SERVER LINK'}
+              </button>
+            )}
           </div>
         </div>
 
@@ -706,6 +872,9 @@ export function Menus({
   lobby,
   localPlayerId,
   mpNotice,
+  mpServerUrl,
+  onSetMpServerUrl,
+  onProbeMpServer,
   onClearMpNotice,
   onToggleStartSettings,
   onUpdateSettings,
@@ -821,6 +990,9 @@ export function Menus({
     return (
       <MultiplayerEntryScreen
         notice={mpNotice}
+        serverUrl={mpServerUrl}
+        onSetServerUrl={onSetMpServerUrl}
+        onProbeServer={onProbeMpServer}
         onClearNotice={onClearMpNotice}
         onCreateRoom={onCreateRoom}
         onJoinRoom={onJoinRoom}
@@ -835,6 +1007,7 @@ export function Menus({
         lobby={lobby}
         localPlayerId={localPlayerId}
         notice={mpNotice}
+        serverUrl={mpServerUrl}
         onSetConfig={onSetMpConfig}
         onSetLoadout={onSetMpLoadout}
         onStartMatch={onStartMpMatch}

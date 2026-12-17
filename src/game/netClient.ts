@@ -10,6 +10,58 @@ import type {
   WeaponId,
 } from './types';
 
+const SERVER_URL_STORAGE_KEY = 'iron_sector_mp_url_v1';
+
+export interface ServerProbeResult {
+  reachable: boolean;
+  multiplayer: boolean;
+  platform?: string;
+  targetUrl: string;
+}
+
+export function sanitizeServerUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function resolveInitialServerUrl(): string {
+  if (typeof window !== 'undefined') {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromQuery = params.get('server');
+      if (fromQuery) {
+        const clean = sanitizeServerUrl(fromQuery);
+        if (clean) {
+          localStorage.setItem(SERVER_URL_STORAGE_KEY, clean);
+          return clean;
+        }
+      }
+      const fromStorage = localStorage.getItem(SERVER_URL_STORAGE_KEY);
+      if (fromStorage) {
+        const clean = sanitizeServerUrl(fromStorage);
+        if (clean) return clean;
+      }
+    } catch {
+      // ignore storage/query access issues
+    }
+  }
+
+  const fromEnv = import.meta.env.VITE_MULTIPLAYER_URL;
+  if (typeof fromEnv === 'string' && fromEnv.trim()) {
+    return sanitizeServerUrl(fromEnv);
+  }
+  return '';
+}
+
 export interface NetClientHandlers {
   onLobbyState: (state: LobbyRoomState) => void;
   onNotice: (message: string) => void;
@@ -30,9 +82,11 @@ export interface NetClientHandlers {
 export class MultiplayerClient {
   private socket: Socket | null = null;
   private handlers: NetClientHandlers;
+  private serverUrl: string;
 
   constructor(handlers: NetClientHandlers) {
     this.handlers = handlers;
+    this.serverUrl = resolveInitialServerUrl();
   }
 
   public get id(): string {
@@ -43,9 +97,85 @@ export class MultiplayerClient {
     return Boolean(this.socket?.connected);
   }
 
-  private ensureConnected(): Promise<Socket> {
+  public getServerUrl(): string {
+    return this.serverUrl;
+  }
+
+  public setServerUrl(rawUrl: string): { ok: boolean; normalized: string; error?: string } {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+      this.serverUrl = '';
+      try {
+        localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      if (this.socket) {
+        this.socket.disconnect();
+        this.socket = null;
+      }
+      return { ok: true, normalized: '' };
+    }
+
+    const clean = sanitizeServerUrl(trimmed);
+    if (!clean) {
+      return {
+        ok: false,
+        normalized: this.serverUrl,
+        error: 'Enter a valid http:// or https:// server URL.',
+      };
+    }
+
+    if (clean !== this.serverUrl && this.socket) {
+      this.socket.disconnect();
+      this.socket = null;
+    }
+    this.serverUrl = clean;
+    try {
+      localStorage.setItem(SERVER_URL_STORAGE_KEY, clean);
+    } catch {
+      // ignore
+    }
+    return { ok: true, normalized: clean };
+  }
+
+  public async probeServerHealth(overrideUrl?: string): Promise<ServerProbeResult> {
+    const target = overrideUrl !== undefined ? sanitizeServerUrl(overrideUrl) : this.serverUrl;
+    const base = target || (typeof window !== 'undefined' ? window.location.origin : '');
+    const healthUrl = `${base}/api/health`;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 3500);
+
+    try {
+      const resp = await fetch(healthUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      if (!resp.ok) {
+        return { reachable: false, multiplayer: false, targetUrl: target };
+      }
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        multiplayer?: boolean;
+        platform?: string;
+      };
+      return {
+        reachable: Boolean(data.ok),
+        multiplayer: data.multiplayer !== false && Boolean(data.ok),
+        platform: data.platform,
+        targetUrl: target,
+      };
+    } catch {
+      return { reachable: false, multiplayer: false, targetUrl: target };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  private async ensureConnected(): Promise<Socket> {
     if (this.socket && this.socket.connected) {
-      return Promise.resolve(this.socket);
+      return this.socket;
     }
 
     if (this.socket) {
@@ -53,12 +183,27 @@ export class MultiplayerClient {
       this.socket = null;
     }
 
-    const socket = io({
-      transports: ['websocket', 'polling'],
-      reconnection: true,
-      reconnectionAttempts: 3,
-      timeout: 6000,
-    });
+    // Fast preflight check so Vercel serverless hosting gives an immediate clear message
+    const probe = await this.probeServerHealth();
+    if (probe.reachable && !probe.multiplayer) {
+      throw new Error(
+        'VERCEL_NO_WS'
+      );
+    }
+
+    const socket = this.serverUrl
+      ? io(this.serverUrl, {
+          transports: ['websocket', 'polling'],
+          reconnection: true,
+          reconnectionAttempts: 3,
+          timeout: 6000,
+        })
+      : io({
+          transports: ['websocket', 'polling'],
+          reconnection: true,
+          reconnectionAttempts: 3,
+          timeout: 6000,
+        });
 
     socket.on('room:state', (state: LobbyRoomState) => this.handlers.onLobbyState(state));
     socket.on('room:notice', (p: { message: string }) => this.handlers.onNotice(p.message));
@@ -107,6 +252,16 @@ export class MultiplayerClient {
     });
   }
 
+  private formatConnectError(err: unknown): string {
+    if (err instanceof Error && err.message === 'VERCEL_NO_WS') {
+      return 'Vercel does not run persistent Socket.IO servers. Enter your hosted Node server URL (Render/Railway/Fly.io) below or set VITE_MULTIPLAYER_URL.';
+    }
+    if (this.serverUrl) {
+      return `Could not reach multiplayer server at ${this.serverUrl}. Check that it is running.`;
+    }
+    return 'Could not connect to multiplayer server. If hosted on Vercel, configure a hosted Node server URL below.';
+  }
+
   public async createRoom(
     playerName: string
   ): Promise<{ ok: boolean; state?: LobbyRoomState; error?: string }> {
@@ -121,8 +276,8 @@ export class MultiplayerClient {
           }
         );
       });
-    } catch {
-      return { ok: false, error: 'Could not connect to multiplayer server.' };
+    } catch (err) {
+      return { ok: false, error: this.formatConnectError(err) };
     }
   }
 
@@ -151,8 +306,8 @@ export class MultiplayerClient {
           }
         );
       });
-    } catch {
-      return { ok: false, error: 'Could not connect to multiplayer server.' };
+    } catch (err) {
+      return { ok: false, error: this.formatConnectError(err) };
     }
   }
 

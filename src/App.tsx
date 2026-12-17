@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { HUD } from './components/HUD';
 import { Menus } from './components/Menus';
 import { GameEngine } from './game/engine';
+import { ServerProbeResult } from './game/netClient';
 import {
   GameSettings,
   HudSnapshot,
@@ -97,6 +98,7 @@ export default function App() {
   const [lobby, setLobby] = useState<LobbyRoomState | null>(null);
   const [mpNotice, setMpNotice] = useState<string | null>(null);
   const [localPlayerId, setLocalPlayerId] = useState('');
+  const [mpServerUrl, setMpServerUrl] = useState('');
 
   useEffect(() => {
     const el = mountRef.current;
@@ -117,6 +119,7 @@ export default function App() {
       }
     );
     engineRef.current = engine;
+    setMpServerUrl(engine.getMultiplayerServerUrl());
 
     return () => {
       engine.dispose();
@@ -163,6 +166,21 @@ export default function App() {
         lobby={lobby}
         localPlayerId={localPlayerId}
         mpNotice={mpNotice}
+        mpServerUrl={mpServerUrl}
+        onSetMpServerUrl={(url) => {
+          const res = engineRef.current?.setMultiplayerServerUrl(url) ?? {
+            ok: false,
+            normalized: mpServerUrl,
+            error: 'Engine not ready.',
+          };
+          if (res.ok) setMpServerUrl(res.normalized);
+          return res;
+        }}
+        onProbeMpServer={(overrideUrl): Promise<ServerProbeResult> =>
+          engineRef.current
+            ? engineRef.current.probeMultiplayerServer(overrideUrl)
+            : Promise.resolve({ reachable: false, multiplayer: false, targetUrl: '' })
+        }
         onClearMpNotice={() => setMpNotice(null)}
         onToggleStartSettings={setShowStartSettings}
         onUpdateSettings={handleUpdateSettings}

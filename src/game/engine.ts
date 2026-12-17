@@ -3,7 +3,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { ArenaData, buildArena } from './arena';
 import { SoundEngine } from './audio';
 import { EnemyInstance, EnemyManager } from './enemies';
-import { MultiplayerClient } from './netClient';
+import { MultiplayerClient, ServerProbeResult } from './netClient';
 import { PickupKind, PickupManager } from './pickups';
 import { PlayerController, PlayerInputState } from './player';
 import { RemotePlayerManager } from './remotePlayers';
@@ -506,6 +506,18 @@ export class GameEngine {
 
   public getLocalPlayerId(): string {
     return this.netClient.id;
+  }
+
+  public getMultiplayerServerUrl(): string {
+    return this.netClient.getServerUrl();
+  }
+
+  public setMultiplayerServerUrl(url: string): { ok: boolean; normalized: string; error?: string } {
+    return this.netClient.setServerUrl(url);
+  }
+
+  public probeMultiplayerServer(overrideUrl?: string): Promise<ServerProbeResult> {
+    return this.netClient.probeServerHealth(overrideUrl);
   }
 
   public openMultiplayerMenu(): void {
