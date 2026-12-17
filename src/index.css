@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #0b0e14;
+    color: #f1f5f9;
+    user-select: none;
+    -webkit-user-select: none;
+    font-family: 'Bahnschrift', 'DIN Alternate', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+}
+
+.font-mono-hud {
+  font-family: 'JetBrains Mono', 'Cascadia Code', 'Consolas', ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+input[type='range'].tactical-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: rgba(148, 163, 184, 0.25);
+  height: 6px;
+  border-radius: 2px;
+  outline: none;
+}
+
+input[type='range'].tactical-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  background: #f59e0b;
+  border: 2px solid #0b0e14;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+input[type='range'].tactical-slider::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  background: #f59e0b;
+  border: 2px solid #0b0e14;
+  border-radius: 2px;
+  cursor: pointer;
+}

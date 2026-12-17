@@ -1,0 +1,6 @@
+{
+  "name": "IRON SECTOR // 3D FPS Arena",
+  "description": "A procedural Three.js 3D first-person shooter arena with five distinct weapons, three robot enemy types, wave progression, and synthesized Web Audio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
