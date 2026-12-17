@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ServerProbeResult } from '../game/netClient';
+import { resolveInitialRoomCode, ServerProbeResult } from '../game/netClient';
 import {
   DEATHMATCH_WIN_KILLS,
   GameMode,
@@ -276,7 +276,7 @@ function MultiplayerEntryScreen({
   onBack: () => void;
 }) {
   const [playerName, setPlayerName] = useState('OPERATOR');
-  const [joinCode, setJoinCode] = useState('');
+  const [joinCode, setJoinCode] = useState(() => resolveInitialRoomCode());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'create' | 'join' | 'probe' | null>(null);
   const [probe, setProbe] = useState<ServerProbeResult | null>(null);
@@ -353,7 +353,7 @@ function MultiplayerEntryScreen({
   const statusLabel = !probe
     ? 'CHECKING...'
     : probe.mode === 'p2p'
-      ? 'CLOUD P2P READY'
+      ? 'CLOUD RELAY READY'
       : 'SERVER ONLINE';
 
   return (
@@ -393,11 +393,12 @@ function MultiplayerEntryScreen({
         {showServerPanel && (
           <div className="mb-5 border border-slate-700 bg-slate-950/95 p-4">
             <div className="mb-1 font-mono-hud text-xs font-bold tracking-wider text-sky-400 uppercase">
-              CONNECTION MODE // {probe?.mode === 'p2p' ? 'SERVERLESS CLOUD P2P (WEBRTC)' : 'DEDICATED SOCKET.IO'}
+              CONNECTION MODE //{' '}
+              {probe?.mode === 'p2p' ? 'SERVERLESS CLOUD RELAY (WSS)' : 'DEDICATED SOCKET.IO'}
             </div>
             <p className="mb-3 text-xs leading-relaxed text-slate-300">
               {probe?.mode === 'p2p'
-                ? 'Running in automatic Serverless WebRTC mode — works directly on Vercel with zero external server required. Optionally paste a dedicated Node.js server URL below.'
+                ? 'Running in automatic Serverless Cloud Relay mode (TLS port 443) — works on Vercel and mobile 4G/5G networks with zero external server required. Optionally paste a dedicated Node.js server URL below.'
                 : 'Connected to a dedicated Node.js + Socket.IO server. Clear or change the URL below at any time.'}
             </p>
             <div className="flex flex-wrap gap-2">
@@ -511,6 +512,11 @@ function MultiplayerEntryScreen({
                   setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''));
                   setError(null);
                 }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && busy === null) {
+                    void handleJoin();
+                  }
+                }}
                 placeholder="ABC123"
                 className="mb-4 w-full border border-slate-700 bg-slate-900 px-4 py-3 text-center font-mono-hud text-xl font-black tracking-[0.35em] text-sky-300 uppercase outline-none focus:border-sky-400"
               />
@@ -566,7 +572,8 @@ function MultiplayerLobbyScreen({
 
   const handleCopyInviteLink = () => {
     try {
-      const url = new URL(window.location.href);
+      const url = new URL(window.location.origin + window.location.pathname);
+      url.searchParams.set('room', lobby.code);
       if (serverUrl) {
         url.searchParams.set('server', serverUrl);
       }
@@ -602,15 +609,13 @@ function MultiplayerLobbyScreen({
             >
               {copied === 'code' ? 'COPIED!' : 'COPY CODE'}
             </button>
-            {serverUrl && (
-              <button
-                type="button"
-                onClick={handleCopyInviteLink}
-                className="cursor-pointer border border-sky-500/70 bg-slate-900 px-3.5 py-1.5 font-mono-hud text-xs font-bold tracking-widest text-sky-300 uppercase hover:bg-sky-500 hover:text-slate-950"
-              >
-                {copied === 'link' ? 'LINK COPIED!' : 'COPY SERVER LINK'}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleCopyInviteLink}
+              className="cursor-pointer border border-sky-500/70 bg-slate-900 px-3.5 py-1.5 font-mono-hud text-xs font-bold tracking-widest text-sky-300 uppercase hover:bg-sky-500 hover:text-slate-950"
+            >
+              {copied === 'link' ? 'LINK COPIED!' : 'COPY INVITE LINK'}
+            </button>
           </div>
         </div>
 

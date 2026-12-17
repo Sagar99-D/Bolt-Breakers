@@ -1,4 +1,4 @@
-import Peer, { type DataConnection } from 'peerjs';
+import mqtt, { type MqttClient } from 'mqtt';
 import { RoomSimulation, type ServerPlayer } from '../../server/simulation.ts';
 import {
   WEAPON_ORDER,
@@ -13,16 +13,15 @@ import {
 } from './types';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const ROOM_PREFIX = 'ironsector-room-';
+const ROOM_TOPIC_PREFIX = 'ironsector/v2/r/';
 const MAX_PLAYERS = 4;
 
-const ICE_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-  ],
-};
+// Public TLS WebSocket (port 443) MQTT brokers so mobile 4G/5G NATs & strict firewalls
+// never stall on WebRTC STUN/TURN ICE negotiation.
+const RELAY_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+] as const;
 
 export interface P2PEventHandlers {
   onLobbyState: (state: LobbyRoomState) => void;
@@ -47,10 +46,7 @@ type P2PMessage =
   | { type: 'join_err'; error: string }
   | { type: 'room:state'; state: LobbyRoomState }
   | { type: 'room:notice'; message: string }
-  | { type: 'room:config'; mode: GameMode; matchType: MatchType }
   | { type: 'room:loadout'; loadout: [WeaponId, WeaponId] }
-  | { type: 'room:start' }
-  | { type: 'room:returnLobby' }
   | { type: 'room:leave' }
   | { type: 'match:started'; lobby: LobbyRoomState; snapshot: NetStateSnapshot }
   | { type: 'room:returnedLobby'; lobby: LobbyRoomState }
@@ -63,10 +59,40 @@ type P2PMessage =
   | { type: 'game:pickup'; kind: 'health' | 'armor' | 'ammo'; notice: string }
   | { type: 'game:banner'; banner: string }
   | { type: 'match:ended'; payload: NetMatchEndPayload }
+  | { type: 'player:ping' }
   | { type: 'player:pose'; x: number; y: number; z: number; yaw: number; pitch: number; reviveHeld: boolean }
   | { type: 'player:fire'; ox: number; oy: number; oz: number; dx: number; dy: number; dz: number; isAiming: boolean }
   | { type: 'player:switch'; weaponId: WeaponId }
   | { type: 'player:reload' };
+
+interface RoomMeta {
+  alive: boolean;
+  hostId: string;
+  ts: number;
+}
+
+interface HostEnvelope {
+  h: string;
+  m: P2PMessage;
+}
+
+interface ClientEnvelope {
+  t: string;
+  m: P2PMessage;
+}
+
+function randomToken(len = 12): string {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let out = '';
+  const bytes = typeof crypto !== 'undefined' && crypto.getRandomValues
+    ? crypto.getRandomValues(new Uint8Array(len))
+    : null;
+  for (let i = 0; i < len; i++) {
+    const idx = bytes ? bytes[i] % alphabet.length : Math.floor(Math.random() * alphabet.length);
+    out += alphabet[idx];
+  }
+  return out;
+}
 
 function sanitizeName(raw: unknown, fallbackIndex: number): string {
   if (typeof raw !== 'string') return `SOLDIER ${fallbackIndex}`;
@@ -78,6 +104,10 @@ function isValidWeaponId(v: unknown): v is WeaponId {
   return typeof v === 'string' && (WEAPON_ORDER as string[]).includes(v);
 }
 
+function isFiniteInRange(v: unknown, min: number, max: number): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
+}
+
 function generateRoomCode(): string {
   let code = '';
   for (let i = 0; i < 6; i++) {
@@ -86,24 +116,50 @@ function generateRoomCode(): string {
   return code;
 }
 
+function roomTopics(code: string) {
+  const base = `${ROOM_TOPIC_PREFIX}${code}`;
+  return {
+    base,
+    meta: `${base}/meta`,
+    bcast: `${base}/bcast`,
+    c2hWildcard: `${base}/c2h/+`,
+    c2h: (clientId: string) => `${base}/c2h/${clientId}`,
+    h2c: (clientId: string) => `${base}/h2c/${clientId}`,
+  };
+}
+
+function safeJsonParse(buf: Uint8Array | string): unknown {
+  try {
+    const text = typeof buf === 'string' ? buf : new TextDecoder().decode(buf);
+    if (text.length > 65536) return null;
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 export class P2PRoomTransport {
   private handlers: P2PEventHandlers;
-  private peer: Peer | null = null;
+  private client: MqttClient | null = null;
   private isHost = false;
   private localId = '';
+  private clientToken = '';
+  private expectedHostId = '';
 
-  // Host state
+  // Room & host state
   private roomCode = '';
   private status: 'lobby' | 'playing' | 'ended' = 'lobby';
   private mode: GameMode = 'gun_upgrade';
   private matchType: MatchType = 'coop';
   private sim: RoomSimulation | null = null;
-  private tickTimer: number | null = null;
-  private hostConnections = new Map<string, DataConnection>();
-
-  // Client state
-  private hostConn: DataConnection | null = null;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private clientTokens = new Map<string, string>();
+  private clientLastSeen = new Map<string, number>();
+  private lastStateBroadcastAt = 0;
+  private lastPoseSentAt = 0;
   private intentionalClose = false;
+  private visibilityListener: (() => void) | null = null;
 
   constructor(handlers: P2PEventHandlers) {
     this.handlers = handlers;
@@ -114,60 +170,101 @@ export class P2PRoomTransport {
   }
 
   public get connected(): boolean {
-    if (!this.peer || this.peer.destroyed) return false;
-    return this.isHost ? Boolean(this.sim) : Boolean(this.hostConn?.open);
+    if (!this.client || !this.client.connected) return false;
+    return this.isHost ? Boolean(this.sim) : Boolean(this.expectedHostId);
+  }
+
+  private attachVisibilityRecovery(): void {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    this.detachVisibilityRecovery();
+
+    const onWake = () => {
+      if (this.intentionalClose || !this.client) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!this.client.connected) {
+        try {
+          this.client.reconnect();
+        } catch {
+          // ignore
+        }
+      } else if (this.isHost && this.roomCode) {
+        this.publishHostMeta(true);
+        if (this.sim) {
+          this.broadcast({ type: 'room:state', state: this.getLobbyState() }, true);
+        }
+      }
+    };
+
+    this.visibilityListener = onWake;
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('focus', onWake);
+  }
+
+  private detachVisibilityRecovery(): void {
+    if (!this.visibilityListener) return;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', this.visibilityListener);
+    }
+    this.visibilityListener = null;
   }
 
   private createSimulation(mode: GameMode, matchType: MatchType): RoomSimulation {
     return new RoomSimulation(mode, matchType, {
       onState: (snapshot) => {
         this.handlers.onGameState(snapshot);
-        this.broadcast({ type: 'game:state', snapshot });
+        const now = Date.now();
+        if (now - this.lastStateBroadcastAt >= 62) {
+          this.lastStateBroadcastAt = now;
+          this.broadcast({ type: 'game:state', snapshot }, false);
+        }
       },
       onShot: (event) => {
         this.handlers.onShot(event);
-        this.broadcast({ type: 'game:shot', event });
+        this.broadcast({ type: 'game:shot', event }, false);
       },
       onEnemyAttack: (event) => {
         this.handlers.onEnemyAttack(event);
-        this.broadcast({ type: 'game:enemyAttack', event });
+        this.broadcast({ type: 'game:enemyAttack', event }, false);
       },
       onPlayerUpgraded: (playerId, weapon) => {
         if (playerId === this.localId) {
           this.handlers.onUpgraded(weapon);
         } else {
-          this.sendToPeer(playerId, { type: 'game:upgraded', weapon });
+          this.sendToPeer(playerId, { type: 'game:upgraded', weapon }, true);
         }
       },
       onPlayerHitFeedback: (attackerId, hitType, killed) => {
         if (attackerId === this.localId) {
           this.handlers.onHitFeedback(hitType, killed);
         } else {
-          this.sendToPeer(attackerId, { type: 'game:hitFeedback', hitType, killed });
+          this.sendToPeer(attackerId, { type: 'game:hitFeedback', hitType, killed }, false);
         }
       },
       onPlayerDamaged: (playerId) => {
         if (playerId === this.localId) {
           this.handlers.onDamaged();
         } else {
-          this.sendToPeer(playerId, { type: 'game:damaged' });
+          this.sendToPeer(playerId, { type: 'game:damaged' }, false);
         }
       },
       onPickupCollected: (playerId, kind, notice) => {
         if (playerId === this.localId) {
           this.handlers.onPickup(kind, notice);
         } else {
-          this.sendToPeer(playerId, { type: 'game:pickup', kind, notice });
+          this.sendToPeer(playerId, { type: 'game:pickup', kind, notice }, true);
         }
       },
       onBanner: (banner) => {
         this.handlers.onBanner(banner);
-        this.broadcast({ type: 'game:banner', banner });
+        this.broadcast({ type: 'game:banner', banner }, true);
       },
       onMatchEnded: (payload) => {
         this.status = 'ended';
         this.handlers.onMatchEnded(payload);
-        this.broadcast({ type: 'match:ended', payload });
+        this.broadcast({ type: 'match:ended', payload }, true);
       },
     });
   }
@@ -242,133 +339,299 @@ export class P2PRoomTransport {
     return 0;
   }
 
-  private broadcast(msg: P2PMessage): void {
-    for (const conn of this.hostConnections.values()) {
-      if (conn.open) {
-        conn.send(msg);
-      }
-    }
+  private publishHostMeta(alive: boolean): void {
+    if (!this.client || !this.client.connected || !this.roomCode || !this.localId) return;
+    const topics = roomTopics(this.roomCode);
+    const meta: RoomMeta = {
+      alive,
+      hostId: this.localId,
+      ts: Date.now(),
+    };
+    this.client.publish(topics.meta, JSON.stringify(meta), {
+      qos: 1,
+      retain: true,
+    });
   }
 
-  private sendToPeer(peerId: string, msg: P2PMessage): void {
-    const conn = this.hostConnections.get(peerId);
-    if (conn && conn.open) {
-      conn.send(msg);
-    }
+  private broadcast(msg: P2PMessage, reliable = true): void {
+    if (!this.client || !this.client.connected || !this.roomCode) return;
+    const topics = roomTopics(this.roomCode);
+    const env: HostEnvelope = { h: this.localId, m: msg };
+    this.client.publish(topics.bcast, JSON.stringify(env), {
+      qos: reliable ? 1 : 0,
+    });
   }
 
-  private handleHostIncomingConnection(conn: DataConnection): void {
-    let joined = false;
+  private sendToPeer(peerId: string, msg: P2PMessage, reliable = true): void {
+    if (!this.client || !this.client.connected || !this.roomCode) return;
+    const topics = roomTopics(this.roomCode);
+    const env: HostEnvelope = { h: this.localId, m: msg };
+    this.client.publish(topics.h2c(peerId), JSON.stringify(env), {
+      qos: reliable ? 1 : 0,
+    });
+  }
 
-    conn.on('data', (raw) => {
-      const msg = raw as P2PMessage;
-      if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
-      if (!this.sim) return;
+  private sendToHost(msg: P2PMessage, reliable = false): void {
+    if (!this.client || !this.client.connected || !this.roomCode || !this.localId) return;
+    const topics = roomTopics(this.roomCode);
+    const env: ClientEnvelope = { t: this.clientToken, m: msg };
+    this.client.publish(topics.c2h(this.localId), JSON.stringify(env), {
+      qos: reliable ? 1 : 0,
+    });
+  }
 
-      if (msg.type === 'join') {
-        if (joined) return;
-        if (this.sim.players.size >= MAX_PLAYERS) {
-          conn.send({
-            type: 'join_err',
-            error: `Room "${this.roomCode}" is full (${MAX_PLAYERS}/${MAX_PLAYERS} players).`,
-          } satisfies P2PMessage);
-          window.setTimeout(() => conn.close(), 150);
-          return;
+  private removeHostPlayer(senderId: string, reason?: string): void {
+    this.clientTokens.delete(senderId);
+    this.clientLastSeen.delete(senderId);
+    if (!this.sim) return;
+    const leaving = this.sim.players.get(senderId);
+    if (!leaving) return;
+    this.sim.players.delete(senderId);
+
+    const lobbyState = this.getLobbyState();
+    this.handlers.onLobbyState(lobbyState);
+    this.broadcast({ type: 'room:state', state: lobbyState }, true);
+
+    const notice = reason ?? `${leaving.name} left the room.`;
+    this.handlers.onNotice(notice);
+    this.broadcast({ type: 'room:notice', message: notice }, true);
+  }
+
+  private handleHostClientMessage(senderId: string, rawPayload: Uint8Array | string): void {
+    if (!this.sim || !this.isHost) return;
+    if (!/^p_[a-z0-9]{6,24}$/.test(senderId)) return;
+
+    const parsed = safeJsonParse(rawPayload) as Partial<ClientEnvelope> | null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.t !== 'string' || !parsed.m) {
+      return;
+    }
+
+    const msg = parsed.m as P2PMessage;
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'join') {
+      const existingToken = this.clientTokens.get(senderId);
+      if (existingToken) {
+        if (existingToken !== parsed.t) return;
+        // Re-acknowledge idempotent join retry
+        const existingPlayer = this.sim.players.get(senderId);
+        if (existingPlayer) {
+          this.clientLastSeen.set(senderId, Date.now());
+          this.sendToPeer(
+            senderId,
+            {
+              type: 'join_ok',
+              playerId: senderId,
+              state: this.getLobbyState(),
+              snapshot: this.status === 'playing' ? this.sim.getSnapshot() : undefined,
+            },
+            true
+          );
         }
-
-        const slot = this.findFreeSlot();
-        const name = sanitizeName(msg.playerName, slot + 1);
-        const player = this.makeServerPlayer(conn.peer, name, false, slot, this.sim);
-        this.sim.players.set(conn.peer, player);
-        this.hostConnections.set(conn.peer, conn);
-        joined = true;
-
-        const lobbyState = this.getLobbyState();
-        conn.send({
-          type: 'join_ok',
-          playerId: conn.peer,
-          state: lobbyState,
-          snapshot: this.status === 'playing' ? this.sim.getSnapshot() : undefined,
-        } satisfies P2PMessage);
-
-        this.handlers.onLobbyState(lobbyState);
-        this.broadcast({ type: 'room:state', state: lobbyState });
-
-        const notice = `${name} joined the room.`;
-        this.handlers.onNotice(notice);
-        this.broadcast({ type: 'room:notice', message: notice });
         return;
       }
 
-      if (!joined) return;
-      const senderId = conn.peer;
-
-      if (msg.type === 'room:loadout') {
-        const p = this.sim.players.get(senderId);
-        if (!p || !Array.isArray(msg.loadout) || msg.loadout.length !== 2) return;
-        const [g1, g2] = msg.loadout;
-        if (!isValidWeaponId(g1) || !isValidWeaponId(g2) || g1 === g2) return;
-        p.loadout = [g1, g2];
-        if (this.status === 'playing' && this.mode === 'free_loadout') {
-          this.sim.initPlayerState(p, p.slotIndex);
-        }
-        const lobbyState = this.getLobbyState();
-        this.handlers.onLobbyState(lobbyState);
-        this.broadcast({ type: 'room:state', state: lobbyState });
-      } else if (msg.type === 'room:leave') {
-        conn.close();
-      } else if (msg.type === 'player:pose') {
-        if (this.status !== 'playing') return;
-        this.sim.handlePlayerPose(
+      if (this.sim.players.size >= MAX_PLAYERS) {
+        this.sendToPeer(
           senderId,
-          msg.x,
-          msg.y,
-          msg.z,
-          msg.yaw,
-          msg.pitch,
-          Boolean(msg.reviveHeld)
+          {
+            type: 'join_err',
+            error: `Room "${this.roomCode}" is full (${MAX_PLAYERS}/${MAX_PLAYERS} players).`,
+          },
+          true
         );
-      } else if (msg.type === 'player:fire') {
-        if (this.status !== 'playing') return;
-        this.sim.handlePlayerFire(
-          senderId,
-          msg.ox,
-          msg.oy,
-          msg.oz,
-          msg.dx,
-          msg.dy,
-          msg.dz,
-          Boolean(msg.isAiming)
-        );
-      } else if (msg.type === 'player:switch') {
-        if (this.status !== 'playing' || !isValidWeaponId(msg.weaponId)) return;
-        this.sim.handlePlayerSwitch(senderId, msg.weaponId);
-      } else if (msg.type === 'player:reload') {
-        if (this.status !== 'playing') return;
-        this.sim.handlePlayerReload(senderId);
+        return;
       }
-    });
 
-    const handleClose = () => {
-      if (!joined) return;
-      joined = false;
-      this.hostConnections.delete(conn.peer);
-      if (!this.sim) return;
-      const leaving = this.sim.players.get(conn.peer);
-      if (!leaving) return;
-      this.sim.players.delete(conn.peer);
+      const slot = this.findFreeSlot();
+      const name = sanitizeName(msg.playerName, slot + 1);
+      const player = this.makeServerPlayer(senderId, name, false, slot, this.sim);
+      this.sim.players.set(senderId, player);
+      this.clientTokens.set(senderId, parsed.t);
+      this.clientLastSeen.set(senderId, Date.now());
 
       const lobbyState = this.getLobbyState();
+      this.sendToPeer(
+        senderId,
+        {
+          type: 'join_ok',
+          playerId: senderId,
+          state: lobbyState,
+          snapshot: this.status === 'playing' ? this.sim.getSnapshot() : undefined,
+        },
+        true
+      );
+
       this.handlers.onLobbyState(lobbyState);
-      this.broadcast({ type: 'room:state', state: lobbyState });
+      this.broadcast({ type: 'room:state', state: lobbyState }, true);
 
-      const notice = `${leaving.name} left the room.`;
+      const notice = `${name} joined the room.`;
       this.handlers.onNotice(notice);
-      this.broadcast({ type: 'room:notice', message: notice });
-    };
+      this.broadcast({ type: 'room:notice', message: notice }, true);
+      return;
+    }
 
-    conn.on('close', handleClose);
-    conn.on('error', handleClose);
+    // All non-join messages require matching session token assigned at join
+    const expectedToken = this.clientTokens.get(senderId);
+    if (!expectedToken || expectedToken !== parsed.t) return;
+    this.clientLastSeen.set(senderId, Date.now());
+
+    if (msg.type === 'player:ping') {
+      return;
+    }
+    if (msg.type === 'room:leave') {
+      this.removeHostPlayer(senderId);
+      return;
+    }
+    if (msg.type === 'room:loadout') {
+      const p = this.sim.players.get(senderId);
+      if (!p || !Array.isArray(msg.loadout) || msg.loadout.length !== 2) return;
+      const [g1, g2] = msg.loadout;
+      if (!isValidWeaponId(g1) || !isValidWeaponId(g2) || g1 === g2) return;
+      p.loadout = [g1, g2];
+      if (this.status === 'playing' && this.mode === 'free_loadout') {
+        this.sim.initPlayerState(p, p.slotIndex);
+      }
+      const lobbyState = this.getLobbyState();
+      this.handlers.onLobbyState(lobbyState);
+      this.broadcast({ type: 'room:state', state: lobbyState }, true);
+      return;
+    }
+    if (msg.type === 'player:pose') {
+      if (this.status !== 'playing') return;
+      if (
+        !isFiniteInRange(msg.x, -120, 120) ||
+        !isFiniteInRange(msg.y, -20, 60) ||
+        !isFiniteInRange(msg.z, -120, 120) ||
+        !isFiniteInRange(msg.yaw, -100, 100) ||
+        !isFiniteInRange(msg.pitch, -10, 10)
+      ) {
+        return;
+      }
+      this.sim.handlePlayerPose(
+        senderId,
+        msg.x,
+        msg.y,
+        msg.z,
+        msg.yaw,
+        msg.pitch,
+        Boolean(msg.reviveHeld)
+      );
+      return;
+    }
+    if (msg.type === 'player:fire') {
+      if (this.status !== 'playing') return;
+      if (
+        !isFiniteInRange(msg.ox, -120, 120) ||
+        !isFiniteInRange(msg.oy, -20, 60) ||
+        !isFiniteInRange(msg.oz, -120, 120) ||
+        !isFiniteInRange(msg.dx, -2, 2) ||
+        !isFiniteInRange(msg.dy, -2, 2) ||
+        !isFiniteInRange(msg.dz, -2, 2)
+      ) {
+        return;
+      }
+      this.sim.handlePlayerFire(
+        senderId,
+        msg.ox,
+        msg.oy,
+        msg.oz,
+        msg.dx,
+        msg.dy,
+        msg.dz,
+        Boolean(msg.isAiming)
+      );
+      return;
+    }
+    if (msg.type === 'player:switch') {
+      if (this.status !== 'playing' || !isValidWeaponId(msg.weaponId)) return;
+      this.sim.handlePlayerSwitch(senderId, msg.weaponId);
+      return;
+    }
+    if (msg.type === 'player:reload') {
+      if (this.status !== 'playing') return;
+      this.sim.handlePlayerReload(senderId);
+    }
+  }
+
+  private async connectToBrokerForHost(
+    brokerUrl: string,
+    code: string,
+    hostId: string
+  ): Promise<{ ok: boolean; client?: MqttClient; collision?: boolean }> {
+    const topics = roomTopics(code);
+    return await new Promise((resolve) => {
+      let settled = false;
+      const client = mqtt.connect(brokerUrl, {
+        clientId: `${hostId}_${randomToken(4)}`,
+        clean: true,
+        connectTimeout: 4000,
+        keepalive: 25,
+        reconnectPeriod: 1500,
+        will: {
+          topic: topics.meta,
+          payload: JSON.stringify({ alive: false, hostId, ts: Date.now() }),
+          qos: 1,
+          retain: true,
+        },
+      });
+
+      const finish = (ok: boolean, collision = false) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        if (!ok) {
+          try {
+            client.end(true);
+          } catch {
+            // ignore
+          }
+          resolve({ ok: false, collision });
+        } else {
+          resolve({ ok: true, client });
+        }
+      };
+
+      const timeout = setTimeout(() => finish(false), 4500);
+
+      client.on('error', () => {
+        if (!settled) finish(false);
+      });
+
+      client.once('connect', () => {
+        let collisionDetected = false;
+        const onMetaCheck = (topic: string, payload: Uint8Array) => {
+          if (topic !== topics.meta) return;
+          const meta = safeJsonParse(payload) as Partial<RoomMeta> | null;
+          if (
+            meta &&
+            meta.alive === true &&
+            typeof meta.ts === 'number' &&
+            Date.now() - meta.ts < 60_000 &&
+            meta.hostId !== hostId
+          ) {
+            collisionDetected = true;
+          }
+        };
+        client.on('message', onMetaCheck);
+        client.subscribe([topics.meta, topics.c2hWildcard], { qos: 1 }, (err) => {
+          if (err) {
+            client.off('message', onMetaCheck);
+            finish(false);
+            return;
+          }
+          setTimeout(() => {
+            client.off('message', onMetaCheck);
+            if (collisionDetected) {
+              finish(false, true);
+            } else {
+              void client.unsubscribe(topics.meta);
+              finish(true);
+            }
+          }, 260);
+        });
+      });
+    });
   }
 
   public async createRoom(
@@ -377,84 +640,233 @@ export class P2PRoomTransport {
     this.dispose();
     this.intentionalClose = false;
 
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const code = generateRoomCode();
-      const peerId = `${ROOM_PREFIX}${code}`;
+    const hostId = `h_${randomToken(10)}`;
 
-      const result = await new Promise<{ ok: boolean; peer?: Peer; retry?: boolean; error?: string }>(
-        (resolve) => {
-          const peer = new Peer(peerId, {
-            debug: 0,
-            config: ICE_CONFIG,
-          });
-          const timeout = window.setTimeout(() => {
-            peer.destroy();
-            resolve({ ok: false, error: 'Timed out connecting to WebRTC signaling service.' });
-          }, 8000);
-
-          peer.on('open', () => {
-            window.clearTimeout(timeout);
-            resolve({ ok: true, peer });
-          });
-
-          peer.on('error', (err) => {
-            window.clearTimeout(timeout);
-            peer.destroy();
-            if (err.type === 'unavailable-id') {
-              resolve({ ok: false, retry: true });
-            } else {
-              resolve({
-                ok: false,
-                error: 'Could not initialize serverless multiplayer signaling.',
-              });
-            }
-          });
+    for (const brokerUrl of RELAY_BROKERS) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const code = generateRoomCode();
+        const conn = await this.connectToBrokerForHost(brokerUrl, code, hostId);
+        if (!conn.ok) {
+          if (conn.collision) continue;
+          break; // try next broker
         }
-      );
 
-      if (!result.ok) {
-        if (result.retry) continue;
-        return { ok: false, error: result.error };
+        const client = conn.client!;
+        const topics = roomTopics(code);
+        this.client = client;
+        this.isHost = true;
+        this.localId = hostId;
+        this.roomCode = code;
+        this.status = 'lobby';
+        this.mode = 'gun_upgrade';
+        this.matchType = 'coop';
+        this.clientTokens.clear();
+        this.clientLastSeen.clear();
+
+        const sim = this.createSimulation(this.mode, this.matchType);
+        const hostName = sanitizeName(playerName, 1);
+        const hostPlayer = this.makeServerPlayer(hostId, hostName, true, 0, sim);
+        sim.players.set(hostId, hostPlayer);
+        this.sim = sim;
+
+        client.on('message', (topic, payload) => {
+          const prefix = `${topics.base}/c2h/`;
+          if (topic.startsWith(prefix)) {
+            const senderId = topic.slice(prefix.length);
+            this.handleHostClientMessage(senderId, payload);
+          }
+        });
+
+        client.on('connect', () => {
+          if (!this.intentionalClose && this.isHost && this.roomCode === code) {
+            client.subscribe(topics.c2hWildcard, { qos: 1 });
+            this.publishHostMeta(true);
+          }
+        });
+
+        this.publishHostMeta(true);
+        this.attachVisibilityRecovery();
+
+        this.tickTimer = setInterval(() => {
+          if (this.status === 'playing' && this.sim) {
+            this.sim.step(0.05);
+          }
+        }, 50);
+
+        this.heartbeatTimer = setInterval(() => {
+          if (this.intentionalClose || !this.isHost) return;
+          this.publishHostMeta(true);
+          const now = Date.now();
+          for (const [peerId, seenAt] of this.clientLastSeen.entries()) {
+            if (now - seenAt > 40_000) {
+              this.removeHostPlayer(peerId);
+            }
+          }
+        }, 4000);
+
+        const state = this.getLobbyState();
+        this.handlers.onLobbyState(state);
+        return { ok: true, state };
       }
+    }
 
-      const peer = result.peer!;
-      this.peer = peer;
-      this.isHost = true;
-      this.localId = peerId;
-      this.roomCode = code;
-      this.status = 'lobby';
-      this.mode = 'gun_upgrade';
-      this.matchType = 'coop';
+    return {
+      ok: false,
+      error: 'Could not reach Cloud Relay service. Check your internet connection and try again.',
+    };
+  }
 
-      const sim = this.createSimulation(this.mode, this.matchType);
-      const hostName = sanitizeName(playerName, 1);
-      const hostPlayer = this.makeServerPlayer(peerId, hostName, true, 0, sim);
-      sim.players.set(peerId, hostPlayer);
-      this.sim = sim;
+  private async tryJoinOnBroker(
+    brokerUrl: string,
+    code: string,
+    playerName: string,
+    clientId: string,
+    clientToken: string
+  ): Promise<{
+    status: 'joined' | 'rejected' | 'not_found' | 'connect_failed';
+    state?: LobbyRoomState;
+    snapshot?: NetStateSnapshot;
+    error?: string;
+    client?: MqttClient;
+    hostId?: string;
+  }> {
+    const topics = roomTopics(code);
 
-      peer.on('connection', (conn) => this.handleHostIncomingConnection(conn));
-      peer.on('disconnected', () => {
-        if (!this.intentionalClose && !peer.destroyed) {
-          try {
-            peer.reconnect();
-          } catch {
-            // ignore
+    return await new Promise((resolve) => {
+      let settled = false;
+      let joinSent = false;
+      let seenHostId = '';
+      let seenMetaAlive: boolean | null = null;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      let initialSendTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const client = mqtt.connect(brokerUrl, {
+        clientId: `${clientId}_${randomToken(4)}`,
+        clean: true,
+        connectTimeout: 4000,
+        keepalive: 25,
+        reconnectPeriod: 1500,
+        will: {
+          topic: topics.c2h(clientId),
+          payload: JSON.stringify({ t: clientToken, m: { type: 'room:leave' } }),
+          qos: 1,
+          retain: false,
+        },
+      });
+
+      const cleanupPending = () => {
+        clearTimeout(overallTimer);
+        if (retryTimer) clearTimeout(retryTimer);
+        if (initialSendTimer) clearTimeout(initialSendTimer);
+      };
+
+      const failAndClose = (
+        status: 'rejected' | 'not_found' | 'connect_failed',
+        error?: string
+      ) => {
+        if (settled) return;
+        settled = true;
+        cleanupPending();
+        try {
+          client.end(true);
+        } catch {
+          // ignore
+        }
+        resolve({ status, error });
+      };
+
+      const overallTimer = setTimeout(() => {
+        failAndClose(
+          seenMetaAlive ? 'rejected' : 'not_found',
+          seenMetaAlive
+            ? `Host did not respond for room "${code}". Ask the host to keep the lobby tab active.`
+            : `Room "${code}" not found or host has left.`
+        );
+      }, 4500);
+
+      const sendJoinPacket = () => {
+        if (settled || !client.connected) return;
+        joinSent = true;
+        const env: ClientEnvelope = {
+          t: clientToken,
+          m: { type: 'join', playerName },
+        };
+        client.publish(topics.c2h(clientId), JSON.stringify(env), { qos: 1 });
+      };
+
+      client.on('error', () => {
+        if (!settled) failAndClose('connect_failed');
+      });
+
+      client.on('message', (topic, payload) => {
+        if (settled) return;
+
+        if (topic === topics.meta) {
+          const meta = safeJsonParse(payload) as Partial<RoomMeta> | null;
+          if (!meta || typeof meta.alive !== 'boolean') return;
+          if (!meta.alive) {
+            seenMetaAlive = false;
+            // Give a brief grace window only if we haven't already seen false from live host
+            if (!joinSent) {
+              failAndClose('not_found', `Room "${code}" not found or host has closed it.`);
+            }
+            return;
+          }
+          if (typeof meta.hostId === 'string' && meta.hostId.startsWith('h_')) {
+            seenHostId = meta.hostId;
+            seenMetaAlive = true;
+            if (!joinSent) {
+              sendJoinPacket();
+            }
+          }
+          return;
+        }
+
+        if (topic === topics.h2c(clientId)) {
+          const env = safeJsonParse(payload) as Partial<HostEnvelope> | null;
+          if (!env || typeof env.h !== 'string' || !env.m) return;
+          if (seenHostId && env.h !== seenHostId) return;
+          const msg = env.m as P2PMessage;
+          if (msg.type === 'join_err') {
+            failAndClose('rejected', msg.error);
+            return;
+          }
+          if (msg.type === 'join_ok') {
+            settled = true;
+            cleanupPending();
+            resolve({
+              status: 'joined',
+              state: msg.state,
+              snapshot: msg.snapshot,
+              client,
+              hostId: env.h,
+            });
           }
         }
       });
 
-      this.tickTimer = window.setInterval(() => {
-        if (this.status === 'playing' && this.sim) {
-          this.sim.step(0.05);
-        }
-      }, 50);
+      client.once('connect', () => {
+        if (settled) return;
+        client.subscribe([topics.meta, topics.h2c(clientId), topics.bcast], { qos: 1 }, (err) => {
+          if (err) {
+            failAndClose('connect_failed');
+            return;
+          }
+          // Wait briefly for retained `meta`; if none arrives, still send `join`
+          initialSendTimer = setTimeout(() => {
+            if (!settled && !joinSent) {
+              sendJoinPacket();
+            }
+          }, 350);
 
-      const state = this.getLobbyState();
-      this.handlers.onLobbyState(state);
-      return { ok: true, state };
-    }
-
-    return { ok: false, error: 'Unable to allocate a unique room code. Please try again.' };
+          retryTimer = setTimeout(() => {
+            if (!settled) {
+              sendJoinPacket();
+            }
+          }, 1600);
+        });
+      });
+    });
   }
 
   public async joinRoom(
@@ -474,77 +886,45 @@ export class P2PRoomTransport {
     this.dispose();
     this.intentionalClose = false;
 
-    return await new Promise((resolve) => {
-      let settled = false;
-      const peer = new Peer({
-        debug: 0,
-        config: ICE_CONFIG,
-      });
+    const clientId = `p_${randomToken(10)}`;
+    const clientToken = randomToken(12);
+    let lastError = `Room "${clean}" not found. Check the code and ask the host to keep the lobby open.`;
+    let anyBrokerConnected = false;
 
-      const finish = (res: {
-        ok: boolean;
-        state?: LobbyRoomState;
-        snapshot?: NetStateSnapshot;
-        error?: string;
-      }) => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timer);
-        if (!res.ok) {
-          this.intentionalClose = true;
-          peer.destroy();
-          this.peer = null;
-          this.hostConn = null;
-        }
-        resolve(res);
-      };
+    for (const brokerUrl of RELAY_BROKERS) {
+      const res = await this.tryJoinOnBroker(brokerUrl, clean, playerName, clientId, clientToken);
+      if (res.status !== 'connect_failed') {
+        anyBrokerConnected = true;
+      }
 
-      const timer = window.setTimeout(() => {
-        finish({
-          ok: false,
-          error: `Timed out joining room "${clean}". Check the code and ask the host to keep the lobby open.`,
-        });
-      }, 10000);
-
-      peer.on('error', (err) => {
-        if (!settled) {
-          if (err.type === 'peer-unavailable') {
-            finish({ ok: false, error: `Room "${clean}" not found. Check the code and try again.` });
-          } else {
-            finish({ ok: false, error: 'Could not connect to room host over WebRTC.' });
-          }
-        }
-      });
-
-      peer.on('open', (myId) => {
-        this.peer = peer;
+      if (res.status === 'joined' && res.client && res.state && res.hostId) {
+        const client = res.client;
+        const topics = roomTopics(clean);
+        this.client = client;
         this.isHost = false;
-        this.localId = myId;
+        this.localId = clientId;
+        this.clientToken = clientToken;
+        this.expectedHostId = res.hostId;
+        this.roomCode = clean;
 
-        const conn = peer.connect(`${ROOM_PREFIX}${clean}`, {
-          reliable: true,
-          serialization: 'json',
-        });
-        this.hostConn = conn;
+        client.on('message', (topic, payload) => {
+          if (this.intentionalClose) return;
 
-        conn.on('open', () => {
-          conn.send({ type: 'join', playerName } satisfies P2PMessage);
-        });
+          if (topic === topics.meta) {
+            const meta = safeJsonParse(payload) as Partial<RoomMeta> | null;
+            if (meta && meta.alive === false && meta.hostId === this.expectedHostId) {
+              this.handlers.onDisconnect('Room host disconnected.');
+              this.dispose();
+            }
+            return;
+          }
 
-        conn.on('data', (raw) => {
-          const msg = raw as P2PMessage;
+          if (topic !== topics.bcast && topic !== topics.h2c(clientId)) return;
+          const env = safeJsonParse(payload) as Partial<HostEnvelope> | null;
+          if (!env || env.h !== this.expectedHostId || !env.m) return;
+          const msg = env.m as P2PMessage;
           if (!msg || typeof msg !== 'object') return;
 
-          if (msg.type === 'join_err') {
-            finish({ ok: false, error: msg.error });
-            return;
-          }
-          if (msg.type === 'join_ok') {
-            this.localId = msg.playerId;
-            this.handlers.onLobbyState(msg.state);
-            finish({ ok: true, state: msg.state, snapshot: msg.snapshot });
-            return;
-          }
           if (msg.type === 'room:state') this.handlers.onLobbyState(msg.state);
           else if (msg.type === 'room:notice') this.handlers.onNotice(msg.message);
           else if (msg.type === 'match:started')
@@ -562,15 +942,40 @@ export class P2PRoomTransport {
           else if (msg.type === 'match:ended') this.handlers.onMatchEnded(msg.payload);
         });
 
-        conn.on('close', () => {
-          if (!settled) {
-            finish({ ok: false, error: `Room "${clean}" closed before joining.` });
-          } else if (!this.intentionalClose) {
-            this.handlers.onDisconnect('Disconnected from room host.');
+        client.on('connect', () => {
+          if (!this.intentionalClose && !this.isHost && this.roomCode === clean) {
+            client.subscribe([topics.meta, topics.h2c(clientId), topics.bcast], { qos: 1 });
           }
         });
-      });
-    });
+
+        this.attachVisibilityRecovery();
+
+        this.heartbeatTimer = setInterval(() => {
+          if (!this.intentionalClose && !this.isHost) {
+            this.sendToHost({ type: 'player:ping' }, false);
+          }
+        }, 4000);
+
+        this.handlers.onLobbyState(res.state);
+        return { ok: true, state: res.state, snapshot: res.snapshot };
+      }
+
+      if (res.status === 'rejected') {
+        return { ok: false, error: res.error ?? lastError };
+      }
+      if (res.error) {
+        lastError = res.error;
+      }
+    }
+
+    if (!anyBrokerConnected) {
+      return {
+        ok: false,
+        error: 'Could not reach Cloud Relay service. Check your internet connection.',
+      };
+    }
+
+    return { ok: false, error: lastError };
   }
 
   public setRoomConfig(mode: GameMode, matchType: MatchType): void {
@@ -581,7 +986,7 @@ export class P2PRoomTransport {
     this.sim.matchType = this.matchType;
     const state = this.getLobbyState();
     this.handlers.onLobbyState(state);
-    this.broadcast({ type: 'room:state', state });
+    this.broadcast({ type: 'room:state', state }, true);
   }
 
   public setLoadout(loadout: [WeaponId, WeaponId]): void {
@@ -598,9 +1003,9 @@ export class P2PRoomTransport {
       }
       const state = this.getLobbyState();
       this.handlers.onLobbyState(state);
-      this.broadcast({ type: 'room:state', state });
-    } else if (this.hostConn?.open) {
-      this.hostConn.send({ type: 'room:loadout', loadout: [g1, g2] } satisfies P2PMessage);
+      this.broadcast({ type: 'room:state', state }, true);
+    } else if (!this.isHost && this.client?.connected) {
+      this.sendToHost({ type: 'room:loadout', loadout: [g1, g2] }, true);
     }
   }
 
@@ -614,7 +1019,7 @@ export class P2PRoomTransport {
     const lobby = this.getLobbyState();
     const snapshot = this.sim.getSnapshot();
     this.handlers.onMatchStarted({ lobby, snapshot });
-    this.broadcast({ type: 'match:started', lobby, snapshot });
+    this.broadcast({ type: 'match:started', lobby, snapshot }, true);
   }
 
   public returnToLobby(): void {
@@ -622,13 +1027,13 @@ export class P2PRoomTransport {
     this.status = 'lobby';
     const lobby = this.getLobbyState();
     this.handlers.onReturnedLobby(lobby);
-    this.broadcast({ type: 'room:returnedLobby', lobby });
+    this.broadcast({ type: 'room:returnedLobby', lobby }, true);
   }
 
   public leaveRoom(): void {
     this.intentionalClose = true;
-    if (!this.isHost && this.hostConn?.open) {
-      this.hostConn.send({ type: 'room:leave' } satisfies P2PMessage);
+    if (!this.isHost && this.client?.connected) {
+      this.sendToHost({ type: 'room:leave' }, true);
     }
     this.dispose();
   }
@@ -643,16 +1048,14 @@ export class P2PRoomTransport {
   ): void {
     if (this.isHost && this.sim && this.status === 'playing') {
       this.sim.handlePlayerPose(this.localId, x, y, z, yaw, pitch, reviveHeld);
-    } else if (this.hostConn?.open) {
-      this.hostConn.send({
-        type: 'player:pose',
-        x,
-        y,
-        z,
-        yaw,
-        pitch,
-        reviveHeld,
-      } satisfies P2PMessage);
+    } else if (!this.isHost && this.client?.connected) {
+      const now = Date.now();
+      if (now - this.lastPoseSentAt < 50) return;
+      this.lastPoseSentAt = now;
+      this.sendToHost(
+        { type: 'player:pose', x, y, z, yaw, pitch, reviveHeld },
+        false
+      );
     }
   }
 
@@ -667,68 +1070,66 @@ export class P2PRoomTransport {
   ): void {
     if (this.isHost && this.sim && this.status === 'playing') {
       this.sim.handlePlayerFire(this.localId, ox, oy, oz, dx, dy, dz, isAiming);
-    } else if (this.hostConn?.open) {
-      this.hostConn.send({
-        type: 'player:fire',
-        ox,
-        oy,
-        oz,
-        dx,
-        dy,
-        dz,
-        isAiming,
-      } satisfies P2PMessage);
+    } else if (!this.isHost && this.client?.connected) {
+      this.sendToHost(
+        { type: 'player:fire', ox, oy, oz, dx, dy, dz, isAiming },
+        false
+      );
     }
   }
 
   public sendSwitch(weaponId: WeaponId): void {
     if (this.isHost && this.sim && this.status === 'playing') {
       this.sim.handlePlayerSwitch(this.localId, weaponId);
-    } else if (this.hostConn?.open) {
-      this.hostConn.send({ type: 'player:switch', weaponId } satisfies P2PMessage);
+    } else if (!this.isHost && this.client?.connected) {
+      this.sendToHost({ type: 'player:switch', weaponId }, true);
     }
   }
 
   public sendReload(): void {
     if (this.isHost && this.sim && this.status === 'playing') {
       this.sim.handlePlayerReload(this.localId);
-    } else if (this.hostConn?.open) {
-      this.hostConn.send({ type: 'player:reload' } satisfies P2PMessage);
+    } else if (!this.isHost && this.client?.connected) {
+      this.sendToHost({ type: 'player:reload' }, true);
     }
   }
 
   public dispose(): void {
     this.intentionalClose = true;
+    this.detachVisibilityRecovery();
+
     if (this.tickTimer !== null) {
-      window.clearInterval(this.tickTimer);
+      clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
-    for (const conn of this.hostConnections.values()) {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+
+    if (this.client) {
+      const c = this.client;
+      if (this.isHost && this.roomCode && c.connected) {
+        try {
+          this.publishHostMeta(false);
+        } catch {
+          // ignore
+        }
+      }
+      this.client = null;
       try {
-        conn.close();
+        c.end(false);
       } catch {
         // ignore
       }
     }
-    this.hostConnections.clear();
-    if (this.hostConn) {
-      try {
-        this.hostConn.close();
-      } catch {
-        // ignore
-      }
-      this.hostConn = null;
-    }
-    if (this.peer) {
-      try {
-        this.peer.destroy();
-      } catch {
-        // ignore
-      }
-      this.peer = null;
-    }
+
+    this.clientTokens.clear();
+    this.clientLastSeen.clear();
     this.sim = null;
     this.localId = '';
+    this.clientToken = '';
+    this.expectedHostId = '';
     this.roomCode = '';
     this.isHost = false;
   }

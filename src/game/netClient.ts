@@ -64,6 +64,18 @@ export function resolveInitialServerUrl(): string {
   return '';
 }
 
+export function resolveInitialRoomCode(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = new URLSearchParams(window.location.search).get('room');
+    if (!raw) return '';
+    const clean = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return clean.length === 6 ? clean : '';
+  } catch {
+    return '';
+  }
+}
+
 export interface NetClientHandlers {
   onLobbyState: (state: LobbyRoomState) => void;
   onNotice: (message: string) => void;

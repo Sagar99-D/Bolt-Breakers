@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { HUD } from './components/HUD';
 import { Menus } from './components/Menus';
 import { GameEngine } from './game/engine';
-import { ServerProbeResult } from './game/netClient';
+import { resolveInitialRoomCode, ServerProbeResult } from './game/netClient';
 import {
   GameSettings,
   HudSnapshot,
@@ -120,6 +120,9 @@ export default function App() {
     );
     engineRef.current = engine;
     setMpServerUrl(engine.getMultiplayerServerUrl());
+    if (resolveInitialRoomCode()) {
+      engine.openMultiplayerMenu();
+    }
 
     return () => {
       engine.dispose();
