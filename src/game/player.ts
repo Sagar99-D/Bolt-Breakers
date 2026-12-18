@@ -11,6 +11,8 @@ export interface PlayerInputState {
   backward: boolean;
   left: boolean;
   right: boolean;
+  moveForward?: number; // Analog -1..+1 (+1 forward)
+  moveRight?: number; // Analog -1..+1 (+1 right)
   sprint: boolean;
   jumpPressed: boolean;
   crouch: boolean;
@@ -194,20 +196,27 @@ export class PlayerController {
       this.leanAmount = 0;
     }
 
-    // Compute horizontal wish direction from yaw
+    // Compute horizontal wish direction from yaw (digital WASD + analog joystick)
     _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
 
+    let fwdAxis = (input.forward ? 1 : 0) - (input.backward ? 1 : 0);
+    let rightAxis = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+    if (input.moveForward !== undefined) fwdAxis += input.moveForward;
+    if (input.moveRight !== undefined) rightAxis += input.moveRight;
+
     _moveDir.set(0, 0, 0);
-    if (input.forward) _moveDir.add(_forward);
-    if (input.backward) _moveDir.sub(_forward);
-    if (input.right) _moveDir.add(_right);
-    if (input.left) _moveDir.sub(_right);
+    _moveDir.addScaledVector(_forward, fwdAxis);
+    _moveDir.addScaledVector(_right, rightAxis);
 
-    const hasMoveInput = _moveDir.lengthSq() > 0.001;
-    if (hasMoveInput) _moveDir.normalize();
+    const rawMag = _moveDir.length();
+    const hasMoveInput = rawMag > 0.04;
+    const analogScale = hasMoveInput ? Math.min(1, rawMag) : 0;
+    if (hasMoveInput) _moveDir.divideScalar(rawMag);
 
-    this.isSprinting = input.sprint && input.forward && !isAiming && !wantsCrouch && hasMoveInput;
+    const movingForward = fwdAxis > 0.25;
+    this.isSprinting =
+      input.sprint && movingForward && !isAiming && !wantsCrouch && hasMoveInput;
     const adsMult = isAiming ? 0.72 : 1.0;
     const crouchMult = wantsCrouch ? 0.58 : 1.0;
     const targetSpeed =
@@ -215,7 +224,8 @@ export class PlayerController {
       (this.isSprinting ? this.sprintMult : 1.0) *
       weaponSpeedMult *
       adsMult *
-      crouchMult;
+      crouchMult *
+      analogScale;
 
     const accel = this.isGrounded ? 16.0 : 5.5;
     const targetVx = hasMoveInput ? _moveDir.x * targetSpeed : 0;

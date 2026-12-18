@@ -394,6 +394,8 @@ export interface RemotePlayerLabelHud {
 export interface GameSettings {
   sensitivity: number;
   volume: number;
+  mobileControls: 'auto' | 'on' | 'off';
+  mobileAutoFire: boolean;
 }
 
 // --- Multiplayer Protocol Types ---
@@ -591,4 +593,7 @@ export interface HudSnapshot {
   grenadeCooldown: number;
   crouching: boolean;
   lean: number;
+  touchActive: boolean;
+  autoFire: boolean;
+  sprintLocked: boolean;
 }

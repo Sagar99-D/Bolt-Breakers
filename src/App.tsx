@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { HUD } from './components/HUD';
 import { Menus } from './components/Menus';
+import { MobileControlsCallbacks } from './components/MobileControls';
 import { GameEngine } from './game/engine';
 import { resolveInitialRoomCode, ServerProbeResult } from './game/netClient';
 import {
@@ -22,12 +23,17 @@ function loadSettings(): GameSettings {
       return {
         sensitivity: typeof parsed.sensitivity === 'number' ? parsed.sensitivity : 1.0,
         volume: typeof parsed.volume === 'number' ? parsed.volume : 0.7,
+        mobileControls:
+          parsed.mobileControls === 'on' || parsed.mobileControls === 'off'
+            ? parsed.mobileControls
+            : 'auto',
+        mobileAutoFire: Boolean(parsed.mobileAutoFire),
       };
     }
   } catch {
     // ignore
   }
-  return { sensitivity: 1.0, volume: 0.7 };
+  return { sensitivity: 1.0, volume: 0.7, mobileControls: 'auto', mobileAutoFire: false };
 }
 
 const INITIAL_HUD: HudSnapshot = {
@@ -94,6 +100,9 @@ const INITIAL_HUD: HudSnapshot = {
   grenades: GRENADE_SPEC.startCount,
   maxGrenades: GRENADE_SPEC.maxCount,
   grenadeCooldown: 0,
+  touchActive: false,
+  autoFire: false,
+  sprintLocked: false,
 };
 
 export default function App() {
@@ -161,13 +170,34 @@ export default function App() {
     }
   };
 
+  const mobileCallbacks = useMemo<MobileControlsCallbacks>(
+    () => ({
+      onMove: (right, forward, sprint) => engineRef.current?.setTouchMove(right, forward, sprint),
+      onLook: (dx, dy) => engineRef.current?.addTouchLook(dx, dy),
+      onFire: (held) => engineRef.current?.setTouchFire(held),
+      onToggleAds: () => engineRef.current?.toggleTouchAds(),
+      onJump: () => engineRef.current?.triggerTouchJump(),
+      onToggleCrouch: () => engineRef.current?.toggleTouchCrouch(),
+      onToggleLean: (dir) => engineRef.current?.toggleTouchLean(dir),
+      onReload: () => engineRef.current?.triggerTouchReload(),
+      onGrenade: () => engineRef.current?.triggerTouchGrenade(),
+      onRevive: (held) => engineRef.current?.setTouchRevive(held),
+      onSwitchWeapon: (id) => engineRef.current?.switchWeaponSlot(id),
+    }),
+    []
+  );
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0b0e14]">
       {/* Isolated WebGL canvas container */}
       <div ref={mountRef} className="absolute inset-0 h-full w-full" />
 
-      {/* Low-occlusion HUD */}
-      <HUD hud={hud} />
+      {/* Low-occlusion HUD + Mobile Multi-Touch Overlay */}
+      <HUD
+        hud={hud}
+        mobileCallbacks={mobileCallbacks}
+        onPause={() => engineRef.current?.pauseGame()}
+      />
 
       {/* Start / Multiplayer / Mode Select / Loadout Select / Pause / Game Over Menus */}
       <Menus

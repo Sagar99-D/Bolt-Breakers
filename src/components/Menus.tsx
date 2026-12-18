@@ -65,7 +65,7 @@ function SettingsBlock({
     <div className="space-y-4 border border-slate-700/80 bg-slate-900/90 p-4">
       <div>
         <div className="mb-1.5 flex items-center justify-between text-xs font-bold tracking-wider text-slate-300 uppercase">
-          <span>Mouse Sensitivity</span>
+          <span>Aim Sensitivity</span>
           <span className="font-mono-hud text-amber-400">{settings.sensitivity.toFixed(2)}x</span>
         </div>
         <input
@@ -97,6 +97,54 @@ function SettingsBlock({
           onChange={(e) => onChange({ ...settings, volume: parseFloat(e.target.value) })}
           className="tactical-slider w-full"
         />
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 border-t border-slate-800 pt-3 sm:grid-cols-2">
+        <div>
+          <div className="mb-1.5 text-[11px] font-bold tracking-wider text-slate-300 uppercase">
+            Touch Controls
+          </div>
+          <div className="grid grid-cols-3 gap-1">
+            {(['auto', 'on', 'off'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => onChange({ ...settings, mobileControls: mode })}
+                className={`min-h-[38px] cursor-pointer border font-mono-hud text-[11px] font-bold uppercase ${
+                  settings.mobileControls === mode
+                    ? 'border-amber-400 bg-amber-500 text-slate-950'
+                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500'
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <div className="mb-1.5 text-[11px] font-bold tracking-wider text-slate-300 uppercase">
+            Mobile Auto-Fire
+          </div>
+          <div className="grid grid-cols-2 gap-1">
+            {([false, true] as const).map((enabled) => (
+              <button
+                key={String(enabled)}
+                type="button"
+                onClick={() => onChange({ ...settings, mobileAutoFire: enabled })}
+                className={`min-h-[38px] cursor-pointer border font-mono-hud text-[11px] font-bold uppercase ${
+                  settings.mobileAutoFire === enabled
+                    ? enabled
+                      ? 'border-emerald-400 bg-emerald-500 text-slate-950'
+                      : 'border-amber-400 bg-amber-500 text-slate-950'
+                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500'
+                }`}
+              >
+                {enabled ? 'ON' : 'OFF'}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -365,8 +413,8 @@ function MultiplayerEntryScreen({
       : 'SERVER ONLINE';
 
   return (
-    <div className="fixed inset-0 flex flex-col justify-center overflow-y-auto bg-slate-950/76 p-6 sm:p-10">
-      <div className="mx-auto w-full max-w-3xl">
+    <div className="fixed inset-0 flex overflow-y-auto bg-slate-950/76 p-4 sm:p-10">
+      <div className="mx-auto my-auto w-full max-w-3xl">
         <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="font-mono-hud text-xs font-bold tracking-[0.24em] text-sky-400 uppercase">
@@ -928,9 +976,9 @@ export function Menus({
 
   if (hud.phase === 'menu') {
     return (
-      <div className="fixed inset-0 flex flex-col justify-between bg-slate-950/50 p-8 sm:p-12">
-        <div className="flex items-center justify-between">
-          <div className="font-mono-hud text-xs font-bold tracking-[0.25em] text-amber-400 uppercase">
+      <div className="fixed inset-0 flex flex-col justify-between overflow-y-auto bg-slate-950/50 p-5 sm:p-12">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="font-mono-hud text-[11px] font-bold tracking-[0.25em] text-amber-400 uppercase sm:text-xs">
             COMBAT ARENA // ZERO-ASSET WEBGL
           </div>
           {hud.highScore > 0 && (
@@ -940,7 +988,7 @@ export function Menus({
           )}
         </div>
 
-        <div className="max-w-xl">
+        <div className="my-auto max-w-xl py-4">
           <svg
             viewBox="0 0 540 120"
             className="mb-4 w-full max-w-[480px]"
@@ -981,35 +1029,37 @@ export function Menus({
             <button
               type="button"
               onClick={onOpenModeSelect}
-              className="cursor-pointer bg-amber-500 px-7 py-3.5 text-sm font-black tracking-[0.2em] text-slate-950 uppercase transition-colors hover:bg-amber-400"
+              className="min-h-[44px] cursor-pointer bg-amber-500 px-6 py-3 text-sm font-black tracking-[0.2em] text-slate-950 uppercase transition-colors hover:bg-amber-400 sm:px-7 sm:py-3.5"
             >
               SINGLE PLAYER
             </button>
             <button
               type="button"
               onClick={onOpenMultiplayer}
-              className="cursor-pointer bg-sky-500 px-7 py-3.5 text-sm font-black tracking-[0.2em] text-slate-950 uppercase transition-colors hover:bg-sky-400"
+              className="min-h-[44px] cursor-pointer bg-sky-500 px-6 py-3 text-sm font-black tracking-[0.2em] text-slate-950 uppercase transition-colors hover:bg-sky-400 sm:px-7 sm:py-3.5"
             >
               MULTIPLAYER
             </button>
             <button
               type="button"
               onClick={() => onToggleStartSettings(!showStartSettings)}
-              className="cursor-pointer border border-slate-600 bg-slate-900/90 px-5 py-3.5 text-xs font-bold tracking-[0.18em] text-slate-200 uppercase transition-colors hover:border-amber-400 hover:text-white"
+              className="min-h-[44px] cursor-pointer border border-slate-600 bg-slate-900/90 px-5 py-3 text-xs font-bold tracking-[0.18em] text-slate-200 uppercase transition-colors hover:border-amber-400 hover:text-white sm:py-3.5"
             >
               {showStartSettings ? 'CLOSE SETTINGS' : 'SETTINGS'}
             </button>
           </div>
 
           {showStartSettings && (
-            <div className="max-w-sm">
+            <div className="max-w-md">
               <SettingsBlock settings={settings} onChange={onUpdateSettings} />
             </div>
           )}
         </div>
 
-        <div className="font-mono-hud text-xs tracking-wider text-slate-300/90 uppercase">
-          WASD Move · Space Jump · Shift Sprint · C/Ctrl Crouch · Q/E Peek · LMB Fire · RMB Aim · R Reload · G Grenade · Tab Scoreboard
+        <div className="font-mono-hud text-[11px] tracking-wider text-slate-300/90 uppercase sm:text-xs">
+          {hud.touchActive
+            ? 'Left Stick Move/Sprint · Right Drag Aim · Fire Shoot & Track · Aim Scope · Q/E Peek · Frag Grenade'
+            : 'WASD Move · Space Jump · Shift Sprint · C/Ctrl Crouch · Q/E Peek · LMB Fire · RMB Aim · R Reload · G Grenade · Tab Scoreboard'}
         </div>
       </div>
     );
@@ -1047,8 +1097,8 @@ export function Menus({
 
   if (hud.phase === 'mode_select') {
     return (
-      <div className="fixed inset-0 flex flex-col justify-center overflow-y-auto bg-slate-950/74 p-6 sm:p-10">
-        <div className="mx-auto w-full max-w-4xl">
+      <div className="fixed inset-0 flex overflow-y-auto bg-slate-950/74 p-4 sm:p-10">
+        <div className="mx-auto my-auto w-full max-w-4xl">
           <div className="mb-5 flex items-center justify-between">
             <div>
               <div className="font-mono-hud text-xs font-bold tracking-[0.24em] text-amber-400 uppercase">
@@ -1260,8 +1310,8 @@ export function Menus({
   if (hud.phase === 'paused') {
     const isHost = lobby?.hostId === localPlayerId;
     return (
-      <div className="fixed inset-0 flex items-center justify-center bg-slate-950/78 p-4">
-        <div className="w-full max-w-md border border-slate-700 bg-slate-950 p-6">
+      <div className="fixed inset-0 flex overflow-y-auto bg-slate-950/78 p-4">
+        <div className="mx-auto my-auto w-full max-w-md border border-slate-700 bg-slate-950 p-5 sm:p-6">
           <div className="mb-1 font-mono-hud text-xs font-bold tracking-[0.22em] text-amber-400 uppercase">
             {hud.isMultiplayer
               ? `ROOM ${hud.roomCode ?? ''} // ${hud.matchType === 'deathmatch' ? 'DEATHMATCH' : 'CO-OP'}`
@@ -1349,8 +1399,8 @@ export function Menus({
     const isVictory = winner?.reason === 'victory';
 
     return (
-      <div className="fixed inset-0 flex items-center justify-center overflow-y-auto bg-slate-950/84 p-4">
-        <div className="w-full max-w-2xl border border-slate-700 bg-slate-950 p-7">
+      <div className="fixed inset-0 flex overflow-y-auto bg-slate-950/84 p-4">
+        <div className="mx-auto my-auto w-full max-w-2xl border border-slate-700 bg-slate-950 p-5 sm:p-7">
           <div
             className={`mb-1 font-mono-hud text-xs font-bold tracking-[0.25em] uppercase ${
               isVictory ? 'text-amber-400' : 'text-rose-400'
@@ -1422,8 +1472,8 @@ export function Menus({
   }
 
   return (
-    <div className="fixed inset-0 flex items-center justify-center bg-slate-950/82 p-4">
-      <div className="w-full max-w-md border border-rose-500/60 bg-slate-950 p-7">
+    <div className="fixed inset-0 flex overflow-y-auto bg-slate-950/82 p-4">
+      <div className="mx-auto my-auto w-full max-w-md border border-rose-500/60 bg-slate-950 p-5 sm:p-7">
         <div className="mb-1 font-mono-hud text-xs font-bold tracking-[0.25em] text-rose-400 uppercase">
           {DIFFICULTY_SPECS[hud.difficulty].label} · UNIT OFFLINE ·{' '}
           {hud.mode === 'gun_upgrade' ? 'RESET TO PISTOL' : 'FREE LOADOUT'}

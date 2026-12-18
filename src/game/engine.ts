@@ -102,7 +102,12 @@ export class GameEngine {
   private difficulty: DifficultyLevel = 'normal';
   private loadout: [WeaponId, WeaponId] = ['rifle', 'shotgun'];
   private pausedMatchActive = false;
-  private settings: GameSettings = { sensitivity: 1.0, volume: 0.7 };
+  private settings: GameSettings = {
+    sensitivity: 1.0,
+    volume: 0.7,
+    mobileControls: 'auto',
+    mobileAutoFire: false,
+  };
   private health = 100;
   private maxHealth = 100;
   private armor = 50;
@@ -173,6 +178,14 @@ export class GameEngine {
   private mouseLeftDown = false;
   private mouseRightDown = false;
   private pointerLocked = false;
+  private isTouchDevice = false;
+  private touchMoveForward = 0;
+  private touchMoveRight = 0;
+  private touchSprint = false;
+  private touchFireHeld = false;
+  private touchAdsToggled = false;
+  private touchLean: -1 | 0 | 1 = 0;
+  private touchReviveHeld = false;
 
   constructor(
     container: HTMLElement,
@@ -184,6 +197,10 @@ export class GameEngine {
     this.settings = { ...initialSettings };
     this.onHudUpdate = onHudUpdate;
     this.onLobbyUpdate = onLobbyUpdate;
+    this.isTouchDevice =
+      'ontouchstart' in window ||
+      navigator.maxTouchPoints > 0 ||
+      (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
 
     try {
       this.highScore = Number(localStorage.getItem(HIGH_SCORE_KEY) || '0') || 0;
@@ -396,6 +413,30 @@ export class GameEngine {
     };
   }
 
+  private get touchActive(): boolean {
+    if (this.settings.mobileControls === 'on') return true;
+    if (this.settings.mobileControls === 'off') return false;
+    return this.isTouchDevice;
+  }
+
+  private resetTouchInputs(): void {
+    this.touchMoveForward = 0;
+    this.touchMoveRight = 0;
+    this.touchSprint = false;
+    this.touchFireHeld = false;
+    this.touchAdsToggled = false;
+    this.touchLean = 0;
+    this.touchReviveHeld = false;
+  }
+
+  private handleFirstTouch = (): void => {
+    if (!this.isTouchDevice) {
+      this.isTouchDevice = true;
+      this.releasePointerLock();
+      this.emitHud();
+    }
+  };
+
   private bindEvents(): void {
     window.addEventListener('resize', this.handleResize);
     window.addEventListener('keydown', this.handleKeyDown);
@@ -406,6 +447,7 @@ export class GameEngine {
     window.addEventListener('mouseup', this.handleMouseUp);
     window.addEventListener('wheel', this.handleWheel, { passive: true });
     window.addEventListener('contextmenu', this.handleContextMenu);
+    window.addEventListener('touchstart', this.handleFirstTouch, { passive: true });
     document.addEventListener('pointerlockchange', this.handlePointerLockChange);
   }
 
@@ -419,6 +461,7 @@ export class GameEngine {
     window.removeEventListener('mouseup', this.handleMouseUp);
     window.removeEventListener('wheel', this.handleWheel);
     window.removeEventListener('contextmenu', this.handleContextMenu);
+    window.removeEventListener('touchstart', this.handleFirstTouch);
     document.removeEventListener('pointerlockchange', this.handlePointerLockChange);
   }
 
@@ -441,6 +484,7 @@ export class GameEngine {
     this.crouchToggled = false;
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
+    this.resetTouchInputs();
   };
 
   private handleContextMenu = (e: MouseEvent): void => {
@@ -451,7 +495,7 @@ export class GameEngine {
 
   private handlePointerLockChange = (): void => {
     this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
-    if (!this.pointerLocked && this.phase === 'playing') {
+    if (!this.pointerLocked && this.phase === 'playing' && !this.touchActive) {
       this.pauseGame();
     }
     this.emitHud();
@@ -504,7 +548,7 @@ export class GameEngine {
   };
 
   private handleMouseDown = (e: MouseEvent): void => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.touchActive) return;
 
     if (!this.pointerLocked) {
       this.requestPointerLock();
@@ -539,6 +583,7 @@ export class GameEngine {
   };
 
   public requestPointerLock(): void {
+    if (this.touchActive) return;
     try {
       const el = this.renderer.domElement;
       if (el.requestPointerLock) {
@@ -562,6 +607,85 @@ export class GameEngine {
   public updateSettings(next: GameSettings): void {
     this.settings = { ...next };
     this.sound.setVolume(next.volume);
+    if (!this.touchActive) {
+      this.resetTouchInputs();
+    } else {
+      this.releasePointerLock();
+    }
+    this.emitHud();
+  }
+
+  // --- Mobile Touch Controls API ---
+
+  public setTouchMove(right: number, forward: number, sprint: boolean): void {
+    this.touchMoveRight = Math.max(-1, Math.min(1, right));
+    this.touchMoveForward = Math.max(-1, Math.min(1, forward));
+    this.touchSprint = sprint;
+  }
+
+  public addTouchLook(dx: number, dy: number): void {
+    if (this.phase !== 'playing') return;
+    const fovScale = this.camera.fov / 75;
+    this.player.addLookDelta(dx * 2.1, dy * 1.85, this.settings.sensitivity, fovScale);
+  }
+
+  public setTouchFire(held: boolean): void {
+    this.sound.unlock();
+    this.touchFireHeld = held;
+    if (!held) {
+      this.semiTriggerConsumed = false;
+    }
+  }
+
+  public toggleTouchAds(): void {
+    if (this.phase !== 'playing') return;
+    this.sound.unlock();
+    this.touchAdsToggled = !this.touchAdsToggled;
+    this.emitHud();
+  }
+
+  public triggerTouchJump(): void {
+    if (this.phase !== 'playing') return;
+    this.sound.unlock();
+    this.jumpJustPressed = true;
+  }
+
+  public toggleTouchCrouch(): void {
+    if (this.phase !== 'playing') return;
+    this.crouchToggled = !this.crouchToggled;
+    this.emitHud();
+  }
+
+  public toggleTouchLean(dir: -1 | 1): void {
+    if (this.phase !== 'playing') return;
+    this.touchLean = this.touchLean === dir ? 0 : dir;
+    this.emitHud();
+  }
+
+  public triggerTouchReload(): void {
+    if (this.phase !== 'playing') return;
+    this.sound.unlock();
+    this.touchAdsToggled = false;
+    if (this.isMultiplayer) {
+      this.netClient.sendReload();
+    } else {
+      this.tryStartReload();
+    }
+  }
+
+  public triggerTouchGrenade(): void {
+    this.sound.unlock();
+    this.tryThrowGrenade();
+  }
+
+  public setTouchRevive(held: boolean): void {
+    this.touchReviveHeld = held;
+  }
+
+  public switchWeaponSlot(id: WeaponId): void {
+    if (this.phase !== 'playing') return;
+    this.sound.unlock();
+    this.switchWeapon(id);
   }
 
   public getLocalPlayerId(): string {
@@ -698,6 +822,7 @@ export class GameEngine {
     this.crouchToggled = false;
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
+    this.resetTouchInputs();
     this.wasAlive = true;
     this.lastServerTick = snapshot.tick;
     this.lastLocalNetFireMs = 0;
@@ -732,6 +857,7 @@ export class GameEngine {
         this.player.position.set(me.x, me.y, me.z);
         this.player.velocity.set(0, 0, 0);
         this.crouchToggled = false;
+        this.resetTouchInputs();
         this.player.isCrouching = false;
         this.player.leanAmount = 0;
         this.player.safeLeanOffset = 0;
@@ -789,7 +915,7 @@ export class GameEngine {
 
     for (const tr of ev.tracers) {
       const start =
-        isLocal && !(this.activeWeapon === 'sniper' && this.mouseRightDown)
+        isLocal && !(this.activeWeapon === 'sniper' && (this.mouseRightDown || this.touchAdsToggled))
           ? _muzzleWorld.clone()
           : new THREE.Vector3(tr.sx, tr.sy, tr.sz);
       const end = new THREE.Vector3(tr.ex, tr.ey, tr.ez);
@@ -980,6 +1106,7 @@ export class GameEngine {
     this.crouchToggled = false;
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
+    this.resetTouchInputs();
 
     this.phase = 'playing';
     this.startWave(1);
@@ -993,6 +1120,7 @@ export class GameEngine {
     this.keys.clear();
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
+    this.resetTouchInputs();
     this.releasePointerLock();
     this.emitHud();
   }
@@ -1009,6 +1137,7 @@ export class GameEngine {
   public quitToMenu(): void {
     this.pausedMatchActive = false;
     this.crouchToggled = false;
+    this.resetTouchInputs();
     this.phase = 'menu';
     this.enemyMgr.clearAll();
     this.pickupMgr.clearAll();
@@ -1096,6 +1225,7 @@ export class GameEngine {
     if (state.mag >= spec.magSize) return;
     if (state.reserve === 0) return;
 
+    this.touchAdsToggled = false;
     this.isReloading = true;
     this.reloadDuration = spec.reloadTime;
     this.reloadTimer = spec.reloadTime;
@@ -1118,7 +1248,7 @@ export class GameEngine {
   }
 
   private tryThrowGrenade(): void {
-    if (this.phase !== 'playing' || !this.pointerLocked) return;
+    if (this.phase !== 'playing' || (!this.pointerLocked && !this.touchActive)) return;
     if (this.grenades <= 0 || this.grenadeCooldown > 0) return;
     if (this.isMultiplayer && (!this.netAlive || this.netDowned)) return;
 
@@ -1145,7 +1275,7 @@ export class GameEngine {
         pos.z,
         this.player.yaw,
         this.player.pitch,
-        this.hasReviveTargetInRange() && this.keys.has('KeyE'),
+        this.hasReviveTargetInRange() && (this.keys.has('KeyE') || this.touchReviveHeld),
         true,
         this.player.isCrouching,
         this.player.leanAmount
@@ -1242,7 +1372,7 @@ export class GameEngine {
       this.sound.playShot(this.activeWeapon);
       this.weaponsVm.triggerFire(this.activeWeapon);
 
-      const isAiming = this.mouseRightDown;
+      const isAiming = this.mouseRightDown || this.touchAdsToggled;
       const adsFactor = isAiming ? 0.52 : 1.0;
       const pitchKick = spec.recoilPitch * adsFactor;
       const yawKick = (Math.random() - 0.5) * 2 * spec.recoilYaw * adsFactor;
@@ -1269,7 +1399,7 @@ export class GameEngine {
         pos.z,
         this.player.yaw,
         this.player.pitch,
-        this.hasReviveTargetInRange() && this.keys.has('KeyE'),
+        this.hasReviveTargetInRange() && (this.keys.has('KeyE') || this.touchReviveHeld),
         true,
         this.player.isCrouching,
         this.player.leanAmount
@@ -1295,7 +1425,7 @@ export class GameEngine {
     this.sound.playShot(this.activeWeapon);
     this.weaponsVm.triggerFire(this.activeWeapon);
 
-    const isAiming = this.mouseRightDown;
+    const isAiming = this.mouseRightDown || this.touchAdsToggled;
     const adsFactor = isAiming ? 0.52 : 1.0;
 
     // Camera recoil
@@ -1635,7 +1765,7 @@ export class GameEngine {
     if (this.isMultiplayer) {
       const spec = WEAPON_SPECS[this.activeWeapon];
       const canAct = this.netAlive && !this.netDowned;
-      const isAiming = canAct && this.mouseRightDown && !this.isReloading;
+      const isAiming = canAct && (this.mouseRightDown || this.touchAdsToggled) && !this.isReloading;
       const isSniperScoped = canAct && this.activeWeapon === 'sniper' && isAiming;
 
       const targetFov = isAiming ? spec.adsFov : this.player.isSprinting && canAct ? 80 : 75;
@@ -1653,22 +1783,28 @@ export class GameEngine {
         const wasGrounded = this.player.isGrounded;
         const forwardHeld = this.keys.has('KeyW') || this.keys.has('ArrowUp');
         const sprintHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
-        if (sprintHeld && forwardHeld) {
+        const effectiveSprint = sprintHeld || this.touchSprint;
+        const movingForward = forwardHeld || this.touchMoveForward > 0.35;
+        if (effectiveSprint && movingForward) {
           this.crouchToggled = false;
+          this.touchAdsToggled = false;
         }
         const crouchHeld =
           this.crouchToggled ||
           this.keys.has('ControlLeft') ||
           this.keys.has('ControlRight');
-        const leanInput =
+        const keyLean =
           (this.keys.has('KeyQ') ? -1 : 0) +
           (this.keys.has('KeyE') && !reviveInRange ? 1 : 0);
+        const leanInput = keyLean !== 0 ? keyLean : this.touchLean;
         const input: PlayerInputState = {
           forward: forwardHeld,
           backward: this.keys.has('KeyS') || this.keys.has('ArrowDown'),
           left: this.keys.has('KeyA') || this.keys.has('ArrowLeft'),
           right: this.keys.has('KeyD') || this.keys.has('ArrowRight'),
-          sprint: sprintHeld,
+          moveForward: this.touchMoveForward,
+          moveRight: this.touchMoveRight,
+          sprint: effectiveSprint,
           jumpPressed: this.jumpJustPressed,
           crouch: crouchHeld,
           lean: leanInput,
@@ -1685,22 +1821,27 @@ export class GameEngine {
       } else {
         this.jumpJustPressed = false;
         this.crouchToggled = false;
+        this.touchAdsToggled = false;
         this.player.applyToCamera(this.camera, 0, -0.45);
       }
 
       this.fireCooldown = Math.max(0, this.fireCooldown - dt);
       this.recoilBloom = Math.max(0, this.recoilBloom - dt * 0.09);
 
-      if (
+      const autoFireReady =
         canAct &&
-        this.mouseLeftDown &&
-        this.pointerLocked &&
-        this.fireCooldown <= 0 &&
-        !this.isReloading
-      ) {
-        if (spec.automatic || !this.semiTriggerConsumed) {
+        this.touchActive &&
+        this.settings.mobileAutoFire &&
+        this.weaponStates[this.activeWeapon].mag > 0 &&
+        this.checkMobileAutoFire(spec.range);
+      const wantsFire =
+        (this.mouseLeftDown && this.pointerLocked) ||
+        (this.touchActive && (this.touchFireHeld || autoFireReady));
+
+      if (canAct && wantsFire && this.fireCooldown <= 0 && !this.isReloading) {
+        if (autoFireReady || spec.automatic || !this.semiTriggerConsumed) {
           this.fireActiveWeapon();
-          if (!spec.automatic) {
+          if (!spec.automatic && !autoFireReady) {
             this.semiTriggerConsumed = true;
           }
         }
@@ -1728,7 +1869,7 @@ export class GameEngine {
           pos.z,
           this.player.yaw,
           this.player.pitch,
-          canAct && reviveInRange && this.keys.has('KeyE'),
+          canAct && reviveInRange && (this.keys.has('KeyE') || this.touchReviveHeld),
           false,
           canAct && this.player.isCrouching,
           canAct ? this.player.leanAmount : 0
@@ -1743,7 +1884,7 @@ export class GameEngine {
       this.vfx.update(dt, this.player.position, this.arena, () => {});
     } else {
       const spec = WEAPON_SPECS[this.activeWeapon];
-      const isAiming = this.mouseRightDown && !this.isReloading;
+      const isAiming = (this.mouseRightDown || this.touchAdsToggled) && !this.isReloading;
       const isSniperScoped = this.activeWeapon === 'sniper' && isAiming;
 
       // Smooth FOV interpolation for ADS / sniper zoom
@@ -1757,20 +1898,26 @@ export class GameEngine {
       const wasGrounded = this.player.isGrounded;
       const forwardHeld = this.keys.has('KeyW') || this.keys.has('ArrowUp');
       const sprintHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
-      if (sprintHeld && forwardHeld) {
+      const effectiveSprint = sprintHeld || this.touchSprint;
+      const movingForward = forwardHeld || this.touchMoveForward > 0.35;
+      if (effectiveSprint && movingForward) {
         this.crouchToggled = false;
+        this.touchAdsToggled = false;
       }
       const crouchHeld =
         this.crouchToggled ||
         this.keys.has('ControlLeft') ||
         this.keys.has('ControlRight');
-      const leanInput = (this.keys.has('KeyQ') ? -1 : 0) + (this.keys.has('KeyE') ? 1 : 0);
+      const keyLean = (this.keys.has('KeyQ') ? -1 : 0) + (this.keys.has('KeyE') ? 1 : 0);
+      const leanInput = keyLean !== 0 ? keyLean : this.touchLean;
       const input: PlayerInputState = {
         forward: forwardHeld,
         backward: this.keys.has('KeyS') || this.keys.has('ArrowDown'),
         left: this.keys.has('KeyA') || this.keys.has('ArrowLeft'),
         right: this.keys.has('KeyD') || this.keys.has('ArrowRight'),
-        sprint: sprintHeld,
+        moveForward: this.touchMoveForward,
+        moveRight: this.touchMoveRight,
+        sprint: effectiveSprint,
         jumpPressed: this.jumpJustPressed,
         crouch: crouchHeld,
         lean: leanInput,
@@ -1794,10 +1941,19 @@ export class GameEngine {
         }
       }
 
-      if (this.mouseLeftDown && this.pointerLocked && this.fireCooldown <= 0 && !this.isReloading) {
-        if (spec.automatic || !this.semiTriggerConsumed) {
+      const autoFireReady =
+        this.touchActive &&
+        this.settings.mobileAutoFire &&
+        this.weaponStates[this.activeWeapon].mag > 0 &&
+        this.checkMobileAutoFire(spec.range);
+      const wantsFire =
+        (this.mouseLeftDown && this.pointerLocked) ||
+        (this.touchActive && (this.touchFireHeld || autoFireReady));
+
+      if (wantsFire && this.fireCooldown <= 0 && !this.isReloading) {
+        if (autoFireReady || spec.automatic || !this.semiTriggerConsumed) {
           this.fireActiveWeapon();
-          if (!spec.automatic) {
+          if (!spec.automatic && !autoFireReady) {
             this.semiTriggerConsumed = true;
           }
         }
@@ -2067,9 +2223,56 @@ export class GameEngine {
     };
   }
 
+  private checkMobileAutoFire(range: number): boolean {
+    _rayOrigin.copy(this.camera.position);
+    _rayDir.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+    this.raycaster.set(_rayOrigin, _rayDir);
+    this.raycaster.far = range;
+
+    const worldHits = this.raycaster.intersectObjects(this.arena.raycastMeshes, false);
+    const maxDist = worldHits.length > 0 ? Math.min(range, worldHits[0].distance) : range;
+
+    if (!this.isMultiplayer || this.matchType === 'coop') {
+      const enemyMeshes = this.enemyMgr.getAllHitMeshes();
+      if (enemyMeshes.length === 0) return false;
+      const hits = this.raycaster.intersectObjects(enemyMeshes, false);
+      return hits.length > 0 && hits[0].distance <= maxDist;
+    }
+
+    // Multiplayer Deathmatch: test ray vs living remote player torso/head bounds
+    for (const rig of this.remotePlayers.getRemoteStates()) {
+      const st = rig.state;
+      if (!st.alive || st.downed) continue;
+      const px = rig.group.position.x;
+      const py = rig.group.position.y;
+      const pz = rig.group.position.z;
+      const topY = py + (st.crouching ? 1.28 : 1.72);
+      const bottomY = py + 0.25;
+
+      const dx = px - _rayOrigin.x;
+      const dz = pz - _rayOrigin.z;
+      const tProj = dx * _rayDir.x + (py + 0.95 - _rayOrigin.y) * _rayDir.y + dz * _rayDir.z;
+      if (tProj < 0.4 || tProj > maxDist) continue;
+
+      const closestX = _rayOrigin.x + _rayDir.x * tProj;
+      const closestY = _rayOrigin.y + _rayDir.y * tProj;
+      const closestZ = _rayOrigin.z + _rayDir.z * tProj;
+      if (closestY < bottomY || closestY > topY) continue;
+
+      const horizDistSq = (closestX - px) * (closestX - px) + (closestZ - pz) * (closestZ - pz);
+      if (horizDistSq <= 0.36 * 0.36) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private emitHud(): void {
     const spec = WEAPON_SPECS[this.activeWeapon];
-    const isAiming = this.mouseRightDown && !this.isReloading && this.phase === 'playing';
+    const isAiming =
+      (this.mouseRightDown || this.touchAdsToggled) &&
+      !this.isReloading &&
+      this.phase === 'playing';
     const isSniperScoped = this.activeWeapon === 'sniper' && isAiming;
     const crouchSpreadMult = this.player.isCrouching ? 0.72 : 1.0;
     const spreadRad =
@@ -2172,6 +2375,9 @@ export class GameEngine {
       grenades: this.grenades,
       maxGrenades: this.maxGrenades,
       grenadeCooldown: this.grenadeCooldown,
+      touchActive: this.touchActive,
+      autoFire: this.settings.mobileAutoFire,
+      sprintLocked: this.touchSprint,
     });
   }
 
