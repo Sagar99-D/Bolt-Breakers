@@ -541,23 +541,65 @@ export function HUD({ hud }: HUDProps) {
           </div>
         )}
 
-        {/* Active Weapon & Magazine */}
-        <div className="flex items-baseline gap-4 border-r-3 border-amber-400 bg-slate-950/85 px-4 py-2.5">
-          <div className="text-right">
-            <div className="text-[11px] font-bold tracking-widest text-amber-400 uppercase">
-              {activeSpec.name}
+        {/* Active Weapon, Magazine & Frag Grenades */}
+        <div className="flex items-stretch gap-2">
+          <div
+            className={`flex flex-col justify-between border-r-2 px-3 py-2 ${
+              hud.grenades > 0 && hud.grenadeCooldown <= 0.02
+                ? 'border-emerald-400 bg-slate-950/85'
+                : 'border-slate-700 bg-slate-950/75 opacity-75'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono-hud text-[10px] font-bold tracking-widest text-emerald-400 uppercase">
+                FRAG
+              </span>
+              <span className="border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono-hud text-[10px] font-bold text-slate-200">
+                G
+              </span>
             </div>
-            <div className="text-[10px] tracking-wider text-slate-400 uppercase">
-              {hud.mode === 'gun_upgrade'
-                ? 'R RELOAD · RMB AIM'
-                : '1-2 SWITCH · R RELOAD · RMB AIM'}
+            <div className="mt-1 flex items-center gap-1.5">
+              {Array.from({ length: hud.maxGrenades }).map((_, idx) => {
+                const filled = idx < hud.grenades;
+                return (
+                  <svg
+                    key={idx}
+                    viewBox="0 0 20 24"
+                    className={`h-5 w-4 ${filled ? 'text-emerald-400' : 'text-slate-700'}`}
+                    fill="currentColor"
+                    aria-hidden="true"
+                  >
+                    <rect x="7" y="1" width="6" height="3" rx="0.5" />
+                    <path d="M13 3h2.5v5H14V4.5H13z" />
+                    <ellipse cx="10" cy="14" rx="6.5" ry="8" />
+                    <line x1="4" y1="11.5" x2="16" y2="11.5" stroke="#090d14" strokeWidth="1.2" />
+                    <line x1="4" y1="16.5" x2="16" y2="16.5" stroke="#090d14" strokeWidth="1.2" />
+                  </svg>
+                );
+              })}
+              <span className="ml-1 font-mono-hud text-lg leading-none font-bold text-white">
+                {hud.grenades}
+              </span>
             </div>
           </div>
-          <div className="font-mono-hud text-3xl leading-none font-bold text-white">
-            {activeSlot.mag}
-            <span className="ml-1.5 text-lg text-slate-400">
-              / {activeSlot.reserve < 0 ? '∞' : activeSlot.reserve}
-            </span>
+
+          <div className="flex items-baseline gap-4 border-r-3 border-amber-400 bg-slate-950/85 px-4 py-2.5">
+            <div className="text-right">
+              <div className="text-[11px] font-bold tracking-widest text-amber-400 uppercase">
+                {activeSpec.name}
+              </div>
+              <div className="text-[10px] tracking-wider text-slate-400 uppercase">
+                {hud.mode === 'gun_upgrade'
+                  ? 'R RELOAD · G FRAG · RMB AIM'
+                  : '1-2 SWITCH · R RELOAD · G FRAG · RMB AIM'}
+              </div>
+            </div>
+            <div className="font-mono-hud text-3xl leading-none font-bold text-white">
+              {activeSlot.mag}
+              <span className="ml-1.5 text-lg text-slate-400">
+                / {activeSlot.reserve < 0 ? '∞' : activeSlot.reserve}
+              </span>
+            </div>
           </div>
         </div>
       </div>

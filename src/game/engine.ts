@@ -1,8 +1,14 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ArenaData, buildArena } from './arena';
 import { SoundEngine } from './audio';
 import { EnemyInstance, EnemyManager } from './enemies';
+import { computeGrenadeSplashDamage } from './grenadePhysics';
+import { GrenadeManager } from './grenades';
 import { MultiplayerClient, ServerProbeResult } from './netClient';
 import { PickupKind, PickupManager } from './pickups';
 import { PlayerController, PlayerInputState } from './player';
@@ -15,12 +21,15 @@ import {
   GameMode,
   GamePhase,
   GameSettings,
+  GRENADE_SPEC,
   GUN_UPGRADE_TIERS,
   HudSnapshot,
   LobbyRoomState,
   MatchType,
   NetEnemyAttackEvent,
   NetEnemyState,
+  NetGrenadeExplodeEvent,
+  NetGrenadeState,
   NetMatchEndPayload,
   NetPickupState,
   NetPlayerState,
@@ -55,6 +64,8 @@ export class GameEngine {
   private onHudUpdate: (hud: HudSnapshot) => void;
 
   private renderer: THREE.WebGLRenderer;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private isSoftwareGl: boolean;
@@ -65,6 +76,7 @@ export class GameEngine {
   private weaponsVm: WeaponViewModelManager;
   private enemyMgr: EnemyManager;
   private pickupMgr: PickupManager;
+  private grenadeMgr: GrenadeManager;
   private vfx: VfxManager;
   private remotePlayers: RemotePlayerManager;
   private netClient: MultiplayerClient;
@@ -107,8 +119,17 @@ export class GameEngine {
   private netMatchWinner: NetMatchEndPayload | null = null;
   private latestNetEnemies: NetEnemyState[] = [];
   private latestNetPickups: NetPickupState[] = [];
+  private latestNetGrenades: NetGrenadeState[] = [];
   private poseSendAccum = 0;
+  private lastServerTick = 0;
+  private lastLocalNetFireMs = 0;
+  private lastLocalGrenadeThrowMs = 0;
   private wasAlive = true;
+
+  // Grenade state
+  private grenades: number = GRENADE_SPEC.startCount;
+  private maxGrenades: number = GRENADE_SPEC.maxCount;
+  private grenadeCooldown = 0;
 
   // Wave state
   private wave = 1;
@@ -187,9 +208,9 @@ export class GameEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    const skyColor = 0x161d29;
+    const skyColor = 0x161f2e;
     this.scene.background = new THREE.Color(skyColor);
-    this.scene.fog = new THREE.FogExp2(skyColor, 0.0155);
+    this.scene.fog = new THREE.FogExp2(skyColor, 0.0115);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -201,10 +222,10 @@ export class GameEngine {
     this.scene.add(this.camera);
 
     // 3-point warm/cool industrial lighting
-    const hemi = new THREE.HemisphereLight(0x88b4e6, 0x262930, 0.85);
+    const hemi = new THREE.HemisphereLight(0x88b4e6, 0x262930, 0.9);
     this.scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xfff0d4, 2.2);
+    const keyLight = new THREE.DirectionalLight(0xffe6c2, 2.35);
     keyLight.position.set(28, 42, 22);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(2048, 2048);
@@ -219,9 +240,13 @@ export class GameEngine {
     keyLight.shadow.normalBias = 0.02;
     this.scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x60a5fa, 0.65);
+    const rimLight = new THREE.DirectionalLight(0x60a5fa, 0.85);
     rimLight.position.set(-28, 18, -26);
     this.scene.add(rimLight);
+
+    const fillLight = new THREE.DirectionalLight(0xffb470, 0.35);
+    fillLight.position.set(-24, 14, 24);
+    this.scene.add(fillLight);
 
     // Core subsystems
     this.textures = createProceduralTextures(this.renderer);
@@ -229,12 +254,13 @@ export class GameEngine {
     this.scene.add(this.arena.group);
 
     this.player = new PlayerController();
-    this.weaponsVm = new WeaponViewModelManager();
+    this.weaponsVm = new WeaponViewModelManager(this.textures);
     this.camera.add(this.weaponsVm.container);
     this.weaponsVm.container.visible = false;
 
     this.enemyMgr = new EnemyManager(this.scene, this.textures);
     this.pickupMgr = new PickupManager(this.scene);
+    this.grenadeMgr = new GrenadeManager(this.scene);
     this.vfx = new VfxManager(this.scene);
     this.remotePlayers = new RemotePlayerManager(this.scene, this.textures);
     this.sound = new SoundEngine();
@@ -261,6 +287,8 @@ export class GameEngine {
         this.lobbyState = lobby;
         this.enemyMgr.clearAll();
         this.pickupMgr.clearAll();
+        this.grenadeMgr.clearAll();
+        this.latestNetGrenades = [];
         this.vfx.clearAll();
         this.remotePlayers.clearAll();
         this.weaponsVm.container.visible = false;
@@ -272,6 +300,7 @@ export class GameEngine {
       onGameState: (snapshot) => this.applyServerSnapshot(snapshot),
       onShot: (ev) => this.handleNetworkShot(ev),
       onEnemyAttack: (ev) => this.handleNetworkEnemyAttack(ev),
+      onGrenadeExplode: (ev) => this.handleNetworkGrenadeExplode(ev),
       onUpgraded: (weapon) => {
         const sp = WEAPON_SPECS[weapon];
         this.activeWeapon = weapon;
@@ -318,6 +347,8 @@ export class GameEngine {
           this.lobbyState = null;
           this.enemyMgr.clearAll();
           this.pickupMgr.clearAll();
+          this.grenadeMgr.clearAll();
+          this.latestNetGrenades = [];
           this.vfx.clearAll();
           this.remotePlayers.clearAll();
           this.weaponsVm.container.visible = false;
@@ -332,6 +363,11 @@ export class GameEngine {
     this.weaponStates = this.createInitialWeaponStates();
 
     if (!this.isSoftwareGl) {
+      this.composer = new EffectComposer(this.renderer);
+      this.composer.addPass(new RenderPass(this.scene, this.camera));
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.26, 0.38, 0.9);
+      this.composer.addPass(this.bloomPass);
+      this.composer.addPass(new OutputPass());
       this.renderer.compile(this.scene, this.camera);
     }
 
@@ -382,6 +418,12 @@ export class GameEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    if (this.composer) {
+      this.composer.setSize(w, h);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.resolution.set(w, h);
+    }
   };
 
   private handleBlur = (): void => {
@@ -430,6 +472,8 @@ export class GameEngine {
       } else {
         this.tryStartReload();
       }
+    } else if (e.code === 'KeyG' && !e.repeat) {
+      this.tryThrowGrenade();
     } else if (this.mode === 'free_loadout') {
       if (e.code === 'Digit1') this.switchWeapon(this.loadout[0]);
       else if (e.code === 'Digit2') this.switchWeapon(this.loadout[1]);
@@ -457,6 +501,9 @@ export class GameEngine {
     if (e.button === 0) {
       this.mouseLeftDown = true;
       this.semiTriggerConsumed = false;
+    } else if (e.button === 1) {
+      e.preventDefault();
+      this.tryThrowGrenade();
     } else if (e.button === 2) {
       this.mouseRightDown = true;
     }
@@ -587,6 +634,8 @@ export class GameEngine {
     this.lobbyState = null;
     this.enemyMgr.clearAll();
     this.pickupMgr.clearAll();
+    this.grenadeMgr.clearAll();
+    this.latestNetGrenades = [];
     this.vfx.clearAll();
     this.remotePlayers.clearAll();
     this.weaponsVm.container.visible = false;
@@ -606,6 +655,8 @@ export class GameEngine {
 
     this.enemyMgr.clearAll();
     this.pickupMgr.clearAll();
+    this.grenadeMgr.clearAll();
+    this.latestNetGrenades = [];
     this.vfx.clearAll();
     this.remotePlayers.clearAll();
     this.player.reset();
@@ -621,6 +672,9 @@ export class GameEngine {
     this.weaponsVm.container.visible = true;
     this.isReloading = false;
     this.fireCooldown = 0;
+    this.grenades = GRENADE_SPEC.startCount;
+    this.maxGrenades = GRENADE_SPEC.maxCount;
+    this.grenadeCooldown = 0;
     this.recoilBloom = 0;
     this.damageFlash = 0;
     this.hitMarker = 'none';
@@ -630,6 +684,9 @@ export class GameEngine {
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
     this.wasAlive = true;
+    this.lastServerTick = snapshot.tick;
+    this.lastLocalNetFireMs = 0;
+    this.lastLocalGrenadeThrowMs = 0;
 
     this.phase = 'playing';
     this.applyServerSnapshot(snapshot);
@@ -638,12 +695,14 @@ export class GameEngine {
   }
 
   private applyServerSnapshot(snapshot: NetStateSnapshot): void {
+    this.lastServerTick = snapshot.tick;
     this.wave = snapshot.wave;
     this.mode = snapshot.mode;
     this.matchType = snapshot.matchType;
     this.netEnemiesRemaining = snapshot.enemiesRemaining;
     this.latestNetEnemies = snapshot.enemies;
     this.latestNetPickups = snapshot.pickups;
+    this.latestNetGrenades = snapshot.grenades ?? [];
     this.netScoreboard = snapshot.players;
 
     this.remotePlayers.syncStates(snapshot.players, this.netClient.id);
@@ -671,13 +730,28 @@ export class GameEngine {
       this.isReloading = me.isReloading;
       this.netReloadProgress = me.reloadProgress;
 
-      if (this.activeWeapon !== me.activeWeapon) {
+      const switchedWeapon = this.activeWeapon !== me.activeWeapon;
+      if (switchedWeapon) {
         this.activeWeapon = me.activeWeapon;
         this.weaponsVm.setActiveWeapon(me.activeWeapon);
       }
-      this.weaponStates[me.activeWeapon].mag = me.mag;
+      const firedRecently = performance.now() - this.lastLocalNetFireMs < 140;
+      if (
+        switchedWeapon ||
+        me.isReloading ||
+        !firedRecently ||
+        me.mag <= this.weaponStates[me.activeWeapon].mag
+      ) {
+        this.weaponStates[me.activeWeapon].mag = me.mag;
+      }
       this.weaponStates[me.activeWeapon].reserve = me.reserve;
       this.loadout = [me.loadout[0], me.loadout[1]];
+
+      const threwRecently = performance.now() - this.lastLocalGrenadeThrowMs < 180;
+      if (!threwRecently || me.grenades <= this.grenades) {
+        this.grenades = me.grenades;
+      }
+      this.maxGrenades = me.maxGrenades;
     }
   }
 
@@ -716,6 +790,10 @@ export class GameEngine {
         ev.enemyType === 'heavy'
       );
     }
+  }
+
+  private handleNetworkGrenadeExplode(ev: NetGrenadeExplodeEvent): void {
+    this.triggerExplosionEffects(new THREE.Vector3(ev.x, ev.y, ev.z));
   }
 
   public openModeSelect(): void {
@@ -804,6 +882,7 @@ export class GameEngine {
     this.sound.unlock();
     this.enemyMgr.clearAll();
     this.pickupMgr.clearAll();
+    this.grenadeMgr.clearAll();
     this.vfx.clearAll();
     this.player.reset();
 
@@ -813,6 +892,9 @@ export class GameEngine {
     this.kills = 0;
     this.headshots = 0;
     this.wave = 1;
+    this.grenades = GRENADE_SPEC.startCount;
+    this.maxGrenades = GRENADE_SPEC.maxCount;
+    this.grenadeCooldown = 0;
     this.weaponStates = this.createInitialWeaponStates();
 
     if (this.mode === 'free_loadout') {
@@ -876,6 +958,7 @@ export class GameEngine {
     this.phase = 'menu';
     this.enemyMgr.clearAll();
     this.pickupMgr.clearAll();
+    this.grenadeMgr.clearAll();
     this.vfx.clearAll();
     this.weaponsVm.container.visible = false;
     this.releasePointerLock();
@@ -911,6 +994,7 @@ export class GameEngine {
     const cleared = this.wave;
     const bonus = cleared * 150;
     this.score += bonus;
+    this.grenades = Math.min(this.maxGrenades, this.grenades + 1);
     if (this.score > this.highScore) {
       this.highScore = this.score;
       try {
@@ -978,6 +1062,104 @@ export class GameEngine {
     this.reloadTimer = 0;
   }
 
+  private tryThrowGrenade(): void {
+    if (this.phase !== 'playing' || !this.pointerLocked) return;
+    if (this.grenades <= 0 || this.grenadeCooldown > 0) return;
+    if (this.isMultiplayer && (!this.netAlive || this.netDowned)) return;
+
+    const camForward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+    const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).normalize();
+    const throwOrigin = this.camera.position
+      .clone()
+      .addScaledVector(camForward, 0.45)
+      .addScaledVector(camRight, 0.14)
+      .add(new THREE.Vector3(0, -0.08, 0));
+
+    this.grenades = Math.max(0, this.grenades - 1);
+    this.grenadeCooldown = GRENADE_SPEC.cooldown;
+    this.sound.playGrenadePin();
+    this.player.addRecoil(0.018, -0.008);
+
+    if (this.isMultiplayer) {
+      this.lastLocalGrenadeThrowMs = performance.now();
+      const pos = this.player.position;
+      this.poseSendAccum = 0;
+      this.netClient.sendPose(
+        pos.x,
+        pos.y,
+        pos.z,
+        this.player.yaw,
+        this.player.pitch,
+        this.keys.has('KeyE'),
+        true
+      );
+      this.netClient.sendGrenade(
+        this.camera.position.x,
+        this.camera.position.y,
+        this.camera.position.z,
+        camForward.x,
+        camForward.y,
+        camForward.z
+      );
+    } else {
+      this.grenadeMgr.spawnLocal(
+        throwOrigin.x,
+        throwOrigin.y,
+        throwOrigin.z,
+        camForward.x * GRENADE_SPEC.throwSpeed,
+        camForward.y * GRENADE_SPEC.throwSpeed + GRENADE_SPEC.throwUp,
+        camForward.z * GRENADE_SPEC.throwSpeed
+      );
+    }
+    this.emitHud();
+  }
+
+  private triggerExplosionEffects(pos: THREE.Vector3): void {
+    this.vfx.spawnExplosion(pos);
+    const dist = pos.distanceTo(this.player.position);
+    const distFactor = Math.max(0.18, 1 - dist / 42);
+    this.sound.playGrenadeExplosion(distFactor);
+    if (dist < 14) {
+      this.player.addShake(Math.max(0.08, (1 - dist / 14) * 0.45));
+    }
+  }
+
+  private handleLocalGrenadeDetonate = (pos: THREE.Vector3): void => {
+    this.triggerExplosionEffects(pos);
+
+    const victims = [...this.enemyMgr.enemies];
+    let hitAny = false;
+    let killedAny = false;
+
+    for (const enemy of victims) {
+      const dmg = computeGrenadeSplashDamage(
+        pos.x,
+        pos.y,
+        pos.z,
+        enemy.group.position.x,
+        enemy.group.position.y + enemy.spec.height * 0.52,
+        enemy.group.position.z
+      );
+      if (dmg <= 0) continue;
+      hitAny = true;
+      const killed = this.enemyMgr.damageEnemy(enemy, dmg);
+      if (killed) {
+        killedAny = true;
+        this.handleEnemyKilled(enemy, false);
+      }
+    }
+
+    if (hitAny) {
+      this.hitMarker = 'body';
+      this.hitMarkerTimer = 0.18;
+      this.sound.playHitMarker(false);
+    }
+    if (killedAny) {
+      this.sound.playKillConfirm();
+      this.hitstopTimer = 0.03;
+    }
+  };
+
   private fireActiveWeapon(): void {
     const spec = WEAPON_SPECS[this.activeWeapon];
     const state = this.weaponStates[this.activeWeapon];
@@ -996,6 +1178,8 @@ export class GameEngine {
 
     if (this.isMultiplayer) {
       if (!this.netAlive || this.netDowned) return;
+      state.mag = Math.max(0, state.mag - 1);
+      this.lastLocalNetFireMs = performance.now();
       this.fireCooldown = 1 / spec.fireRate;
       this.sound.playShot(this.activeWeapon);
       this.weaponsVm.triggerFire(this.activeWeapon);
@@ -1007,6 +1191,30 @@ export class GameEngine {
       this.player.addRecoil(pitchKick, yawKick);
       this.recoilBloom = Math.min(0.05, this.recoilBloom + spec.recoilPitch * 0.45);
 
+      if (!(this.activeWeapon === 'sniper' && isAiming)) {
+        this.weaponsVm.getMuzzleWorldPosition(_muzzleWorld);
+        _spreadRight.set(1, 0, 0).applyQuaternion(this.camera.quaternion).normalize();
+        _spreadUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion).normalize();
+        const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+        this.vfx.spawnShellCasing(
+          _muzzleWorld.clone().addScaledVector(camFwd, -0.35),
+          _spreadRight,
+          _spreadUp
+        );
+      }
+
+      const pos = this.player.position;
+      this.poseSendAccum = 0;
+      this.netClient.sendPose(
+        pos.x,
+        pos.y,
+        pos.z,
+        this.player.yaw,
+        this.player.pitch,
+        this.keys.has('KeyE'),
+        true
+      );
+
       _rayOrigin.copy(this.camera.position);
       const camForward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
       this.netClient.sendFire(
@@ -1016,7 +1224,8 @@ export class GameEngine {
         camForward.x,
         camForward.y,
         camForward.z,
-        isAiming
+        isAiming,
+        Math.max(0, this.lastServerTick - 1)
       );
       return;
     }
@@ -1035,10 +1244,19 @@ export class GameEngine {
     this.player.addRecoil(pitchKick, yawKick);
     this.recoilBloom = Math.min(0.05, this.recoilBloom + spec.recoilPitch * 0.45);
 
-    // Muzzle origin for tracer visual
+    // Muzzle origin for tracer visual + brass shell ejection
     this.weaponsVm.getMuzzleWorldPosition(_muzzleWorld);
     if (this.activeWeapon === 'sniper' && isAiming) {
       _muzzleWorld.copy(this.camera.position).add(new THREE.Vector3(0, -0.1, 0));
+    } else {
+      _spreadRight.set(1, 0, 0).applyQuaternion(this.camera.quaternion).normalize();
+      _spreadUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion).normalize();
+      const camFwdShell = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+      this.vfx.spawnShellCasing(
+        _muzzleWorld.clone().addScaledVector(camFwdShell, -0.35),
+        _spreadRight,
+        _spreadUp
+      );
     }
 
     const baseSpread =
@@ -1195,24 +1413,31 @@ export class GameEngine {
       this.armor = Math.min(this.maxArmor, this.armor + 30);
       this.pickupNotice = '+30 ARMOR';
     } else {
-      let addedAny = false;
+      let addedAmmo = false;
       for (const id of WEAPON_ORDER) {
         const st = this.weaponStates[id];
         const sp = WEAPON_SPECS[id];
         if (st.unlocked && sp.maxReserve > 0 && st.reserve < sp.maxReserve) {
           const addAmt = Math.max(2, Math.ceil(sp.magSize * 0.8));
           st.reserve = Math.min(sp.maxReserve, st.reserve + addAmt);
-          addedAny = true;
+          addedAmmo = true;
         }
       }
-      if (!addedAny && this.weaponStates.pistol.mag === WEAPON_SPECS.pistol.magSize) {
-        // Allow collecting if any non-pistol is unlocked even if full, or ignore if nothing needed
+      const addedFrag = this.grenades < this.maxGrenades;
+      if (addedFrag) {
+        this.grenades = Math.min(this.maxGrenades, this.grenades + 1);
+      }
+      if (!addedAmmo && !addedFrag && this.weaponStates.pistol.mag === WEAPON_SPECS.pistol.magSize) {
         const hasUnlockedReserveWeapon = WEAPON_ORDER.some(
           (id) => id !== 'pistol' && this.weaponStates[id].unlocked
         );
         if (!hasUnlockedReserveWeapon) return false;
       }
-      this.pickupNotice = '+AMMO RESUPPLY';
+      this.pickupNotice = addedFrag
+        ? addedAmmo
+          ? '+AMMO & +1 FRAG'
+          : '+1 FRAG GRENADE'
+        : '+AMMO RESUPPLY';
     }
 
     this.pickupNoticeTimer = 1.6;
@@ -1282,7 +1507,11 @@ export class GameEngine {
       const elapsed = this.clock.elapsedTime;
 
       this.update(dt, elapsed);
-      this.renderer.render(this.scene, this.camera);
+      if (this.isSoftwareGl || !this.composer) {
+        this.renderer.render(this.scene, this.camera);
+      } else {
+        this.composer.render();
+      }
 
       if (this.isSoftwareGl) {
         afterDraw(tick);
@@ -1319,10 +1548,11 @@ export class GameEngine {
     }
 
     if (this.phase === 'paused' && this.isMultiplayer) {
-      // Keep remote players, robots, pickups, and VFX alive behind the pause menu in live multiplayer
+      // Keep remote players, robots, pickups, grenades, and VFX alive behind the pause menu in live multiplayer
       this.remotePlayers.update(dt);
       this.enemyMgr.syncFromServer(this.latestNetEnemies, dt);
       this.pickupMgr.syncFromServer(this.latestNetPickups, dt, elapsed);
+      this.grenadeMgr.syncFromServer(this.latestNetGrenades, dt);
       this.vfx.update(dt, this.player.position, this.arena, () => {});
       return;
     }
@@ -1330,6 +1560,8 @@ export class GameEngine {
     if (this.phase !== 'playing') {
       return;
     }
+
+    this.grenadeCooldown = Math.max(0, this.grenadeCooldown - dt);
 
     // Brief hitstop on heavy sniper/shotgun kills (single-player only)
     if (!this.isMultiplayer && this.hitstopTimer > 0) {
@@ -1424,6 +1656,7 @@ export class GameEngine {
       this.remotePlayers.update(dt);
       this.enemyMgr.syncFromServer(this.latestNetEnemies, dt);
       this.pickupMgr.syncFromServer(this.latestNetPickups, dt, elapsed);
+      this.grenadeMgr.syncFromServer(this.latestNetGrenades, dt);
       // Visual projectile flight only; damage is server-authoritative
       this.vfx.update(dt, this.player.position, this.arena, () => {});
     } else {
@@ -1543,8 +1776,18 @@ export class GameEngine {
         }
       );
 
-      // Update pickups & VFX
+      // Update pickups, grenades & VFX
       this.pickupMgr.update(dt, elapsed, this.player.position, this.handlePickupCollected);
+      this.grenadeMgr.updateLocal(
+        dt,
+        (pos, intensity) => {
+          const d = pos.distanceTo(this.player.position);
+          if (d < 28) {
+            this.sound.playGrenadeBounce(intensity * (1 - d / 28));
+          }
+        },
+        this.handleLocalGrenadeDetonate
+      );
       this.vfx.update(dt, this.player.position, this.arena, this.handlePlayerHit);
     }
 
@@ -1801,6 +2044,9 @@ export class GameEngine {
       remoteLabels: remoteInfo.labels,
       scoreboard: this.netScoreboard,
       matchWinner: this.netMatchWinner,
+      grenades: this.grenades,
+      maxGrenades: this.maxGrenades,
+      grenadeCooldown: this.grenadeCooldown,
     });
   }
 
@@ -1815,10 +2061,13 @@ export class GameEngine {
     this.remotePlayers.dispose();
     this.enemyMgr.dispose();
     this.pickupMgr.dispose();
+    this.grenadeMgr.dispose();
     this.vfx.dispose();
     this.weaponsVm.dispose();
     this.arena.dispose();
     this.textures.dispose();
+    this.bloomPass?.dispose();
+    this.composer?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

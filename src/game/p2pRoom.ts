@@ -6,6 +6,7 @@ import {
   type LobbyRoomState,
   type MatchType,
   type NetEnemyAttackEvent,
+  type NetGrenadeExplodeEvent,
   type NetMatchEndPayload,
   type NetShotEvent,
   type NetStateSnapshot,
@@ -31,6 +32,7 @@ export interface P2PEventHandlers {
   onGameState: (snapshot: NetStateSnapshot) => void;
   onShot: (event: NetShotEvent) => void;
   onEnemyAttack: (event: NetEnemyAttackEvent) => void;
+  onGrenadeExplode: (event: NetGrenadeExplodeEvent) => void;
   onUpgraded: (weapon: WeaponId) => void;
   onHitFeedback: (hitType: 'body' | 'head', killed: boolean) => void;
   onDamaged: () => void;
@@ -53,6 +55,7 @@ type P2PMessage =
   | { type: 'game:state'; snapshot: NetStateSnapshot }
   | { type: 'game:shot'; event: NetShotEvent }
   | { type: 'game:enemyAttack'; event: NetEnemyAttackEvent }
+  | { type: 'game:grenadeExplode'; event: NetGrenadeExplodeEvent }
   | { type: 'game:upgraded'; weapon: WeaponId }
   | { type: 'game:hitFeedback'; hitType: 'body' | 'head'; killed: boolean }
   | { type: 'game:damaged' }
@@ -61,9 +64,10 @@ type P2PMessage =
   | { type: 'match:ended'; payload: NetMatchEndPayload }
   | { type: 'player:ping' }
   | { type: 'player:pose'; x: number; y: number; z: number; yaw: number; pitch: number; reviveHeld: boolean }
-  | { type: 'player:fire'; ox: number; oy: number; oz: number; dx: number; dy: number; dz: number; isAiming: boolean }
+  | { type: 'player:fire'; ox: number; oy: number; oz: number; dx: number; dy: number; dz: number; isAiming: boolean; seenTick?: number }
   | { type: 'player:switch'; weaponId: WeaponId }
-  | { type: 'player:reload' };
+  | { type: 'player:reload' }
+  | { type: 'player:grenade'; ox: number; oy: number; oz: number; dx: number; dy: number; dz: number };
 
 interface RoomMeta {
   alive: boolean;
@@ -216,7 +220,7 @@ export class P2PRoomTransport {
       onState: (snapshot) => {
         this.handlers.onGameState(snapshot);
         const now = Date.now();
-        if (now - this.lastStateBroadcastAt >= 62) {
+        if (now - this.lastStateBroadcastAt >= 35) {
           this.lastStateBroadcastAt = now;
           this.broadcast({ type: 'game:state', snapshot }, false);
         }
@@ -229,6 +233,10 @@ export class P2PRoomTransport {
         this.handlers.onEnemyAttack(event);
         this.broadcast({ type: 'game:enemyAttack', event }, false);
       },
+      onGrenadeExplode: (event) => {
+        this.handlers.onGrenadeExplode(event);
+        this.broadcast({ type: 'game:grenadeExplode', event }, true);
+      },
       onPlayerUpgraded: (playerId, weapon) => {
         if (playerId === this.localId) {
           this.handlers.onUpgraded(weapon);
@@ -240,14 +248,14 @@ export class P2PRoomTransport {
         if (attackerId === this.localId) {
           this.handlers.onHitFeedback(hitType, killed);
         } else {
-          this.sendToPeer(attackerId, { type: 'game:hitFeedback', hitType, killed }, false);
+          this.sendToPeer(attackerId, { type: 'game:hitFeedback', hitType, killed }, true);
         }
       },
       onPlayerDamaged: (playerId) => {
         if (playerId === this.localId) {
           this.handlers.onDamaged();
         } else {
-          this.sendToPeer(playerId, { type: 'game:damaged' }, false);
+          this.sendToPeer(playerId, { type: 'game:damaged' }, true);
         }
       },
       onPickupCollected: (playerId, kind, notice) => {
@@ -326,6 +334,9 @@ export class P2PRoomTransport {
       isReloading: false,
       reloadTimer: 0,
       reloadDuration: 1,
+      grenades: 2,
+      maxGrenades: 3,
+      grenadeCooldown: 0,
     };
     sim.initPlayerState(p, slotIndex);
     return p;
@@ -531,6 +542,10 @@ export class P2PRoomTransport {
       ) {
         return;
       }
+      const seenTick =
+        typeof msg.seenTick === 'number' && Number.isFinite(msg.seenTick)
+          ? msg.seenTick
+          : undefined;
       this.sim.handlePlayerFire(
         senderId,
         msg.ox,
@@ -539,7 +554,8 @@ export class P2PRoomTransport {
         msg.dx,
         msg.dy,
         msg.dz,
-        Boolean(msg.isAiming)
+        Boolean(msg.isAiming),
+        seenTick
       );
       return;
     }
@@ -551,6 +567,21 @@ export class P2PRoomTransport {
     if (msg.type === 'player:reload') {
       if (this.status !== 'playing') return;
       this.sim.handlePlayerReload(senderId);
+      return;
+    }
+    if (msg.type === 'player:grenade') {
+      if (this.status !== 'playing') return;
+      if (
+        !isFiniteInRange(msg.ox, -120, 120) ||
+        !isFiniteInRange(msg.oy, -20, 60) ||
+        !isFiniteInRange(msg.oz, -120, 120) ||
+        !isFiniteInRange(msg.dx, -2, 2) ||
+        !isFiniteInRange(msg.dy, -2, 2) ||
+        !isFiniteInRange(msg.dz, -2, 2)
+      ) {
+        return;
+      }
+      this.sim.handlePlayerGrenade(senderId, msg.ox, msg.oy, msg.oz, msg.dx, msg.dy, msg.dz);
     }
   }
 
@@ -933,6 +964,7 @@ export class P2PRoomTransport {
           else if (msg.type === 'game:state') this.handlers.onGameState(msg.snapshot);
           else if (msg.type === 'game:shot') this.handlers.onShot(msg.event);
           else if (msg.type === 'game:enemyAttack') this.handlers.onEnemyAttack(msg.event);
+          else if (msg.type === 'game:grenadeExplode') this.handlers.onGrenadeExplode(msg.event);
           else if (msg.type === 'game:upgraded') this.handlers.onUpgraded(msg.weapon);
           else if (msg.type === 'game:hitFeedback')
             this.handlers.onHitFeedback(msg.hitType, msg.killed);
@@ -1044,17 +1076,18 @@ export class P2PRoomTransport {
     z: number,
     yaw: number,
     pitch: number,
-    reviveHeld: boolean
+    reviveHeld: boolean,
+    force = false
   ): void {
     if (this.isHost && this.sim && this.status === 'playing') {
       this.sim.handlePlayerPose(this.localId, x, y, z, yaw, pitch, reviveHeld);
     } else if (!this.isHost && this.client?.connected) {
       const now = Date.now();
-      if (now - this.lastPoseSentAt < 50) return;
+      if (!force && now - this.lastPoseSentAt < 45) return;
       this.lastPoseSentAt = now;
       this.sendToHost(
         { type: 'player:pose', x, y, z, yaw, pitch, reviveHeld },
-        false
+        force
       );
     }
   }
@@ -1066,14 +1099,15 @@ export class P2PRoomTransport {
     dx: number,
     dy: number,
     dz: number,
-    isAiming: boolean
+    isAiming: boolean,
+    seenTick?: number
   ): void {
     if (this.isHost && this.sim && this.status === 'playing') {
-      this.sim.handlePlayerFire(this.localId, ox, oy, oz, dx, dy, dz, isAiming);
+      this.sim.handlePlayerFire(this.localId, ox, oy, oz, dx, dy, dz, isAiming, seenTick);
     } else if (!this.isHost && this.client?.connected) {
       this.sendToHost(
-        { type: 'player:fire', ox, oy, oz, dx, dy, dz, isAiming },
-        false
+        { type: 'player:fire', ox, oy, oz, dx, dy, dz, isAiming, seenTick },
+        true
       );
     }
   }
@@ -1091,6 +1125,21 @@ export class P2PRoomTransport {
       this.sim.handlePlayerReload(this.localId);
     } else if (!this.isHost && this.client?.connected) {
       this.sendToHost({ type: 'player:reload' }, true);
+    }
+  }
+
+  public sendGrenade(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number
+  ): void {
+    if (this.isHost && this.sim && this.status === 'playing') {
+      this.sim.handlePlayerGrenade(this.localId, ox, oy, oz, dx, dy, dz);
+    } else if (!this.isHost && this.client?.connected) {
+      this.sendToHost({ type: 'player:grenade', ox, oy, oz, dx, dy, dz }, true);
     }
   }
 

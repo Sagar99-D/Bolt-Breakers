@@ -5,6 +5,7 @@ import type {
   LobbyRoomState,
   MatchType,
   NetEnemyAttackEvent,
+  NetGrenadeExplodeEvent,
   NetMatchEndPayload,
   NetShotEvent,
   NetStateSnapshot,
@@ -84,6 +85,7 @@ export interface NetClientHandlers {
   onGameState: (snapshot: NetStateSnapshot) => void;
   onShot: (event: NetShotEvent) => void;
   onEnemyAttack: (event: NetEnemyAttackEvent) => void;
+  onGrenadeExplode: (event: NetGrenadeExplodeEvent) => void;
   onUpgraded: (weapon: WeaponId) => void;
   onHitFeedback: (hitType: 'body' | 'head', killed: boolean) => void;
   onDamaged: () => void;
@@ -270,6 +272,9 @@ export class MultiplayerClient {
     socket.on('game:state', (snap: NetStateSnapshot) => this.handlers.onGameState(snap));
     socket.on('game:shot', (ev: NetShotEvent) => this.handlers.onShot(ev));
     socket.on('game:enemyAttack', (ev: NetEnemyAttackEvent) => this.handlers.onEnemyAttack(ev));
+    socket.on('game:grenadeExplode', (ev: NetGrenadeExplodeEvent) =>
+      this.handlers.onGrenadeExplode(ev)
+    );
     socket.on('game:upgraded', (p: { weapon: WeaponId }) => this.handlers.onUpgraded(p.weapon));
     socket.on('game:hitFeedback', (p: { hitType: 'body' | 'head'; killed: boolean }) =>
       this.handlers.onHitFeedback(p.hitType, p.killed)
@@ -423,10 +428,11 @@ export class MultiplayerClient {
     z: number,
     yaw: number,
     pitch: number,
-    reviveHeld: boolean
+    reviveHeld: boolean,
+    force = false
   ): void {
     if (this.activeMode === 'p2p') {
-      this.p2p?.sendPose(x, y, z, yaw, pitch, reviveHeld);
+      this.p2p?.sendPose(x, y, z, yaw, pitch, reviveHeld, force);
     } else {
       this.socket?.emit('player:pose', { x, y, z, yaw, pitch, reviveHeld });
     }
@@ -439,12 +445,13 @@ export class MultiplayerClient {
     dx: number,
     dy: number,
     dz: number,
-    isAiming: boolean
+    isAiming: boolean,
+    seenTick?: number
   ): void {
     if (this.activeMode === 'p2p') {
-      this.p2p?.sendFire(ox, oy, oz, dx, dy, dz, isAiming);
+      this.p2p?.sendFire(ox, oy, oz, dx, dy, dz, isAiming, seenTick);
     } else {
-      this.socket?.emit('player:fire', { ox, oy, oz, dx, dy, dz, isAiming });
+      this.socket?.emit('player:fire', { ox, oy, oz, dx, dy, dz, isAiming, seenTick });
     }
   }
 
@@ -461,6 +468,21 @@ export class MultiplayerClient {
       this.p2p?.sendReload();
     } else {
       this.socket?.emit('player:reload');
+    }
+  }
+
+  public sendGrenade(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number
+  ): void {
+    if (this.activeMode === 'p2p') {
+      this.p2p?.sendGrenade(ox, oy, oz, dx, dy, dz);
+    } else {
+      this.socket?.emit('player:grenade', { ox, oy, oz, dx, dy, dz });
     }
   }
 

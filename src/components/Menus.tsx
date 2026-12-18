@@ -965,7 +965,7 @@ export function Menus({
         </div>
 
         <div className="font-mono-hud text-xs tracking-wider text-slate-300/90 uppercase">
-          WASD Move · Space Jump · Shift Sprint · LMB Fire · RMB Aim/Scope · R Reload · Tab Scoreboard
+          WASD Move · Space Jump · Shift Sprint · LMB Fire · RMB Aim/Scope · R Reload · G Grenade · Tab Scoreboard
         </div>
       </div>
     );

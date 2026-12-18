@@ -55,36 +55,42 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     new THREE.MeshStandardMaterial({
       map: textures.floorColor,
       roughnessMap: textures.floorRoughness,
-      roughness: 0.85,
-      metalness: 0.15,
+      bumpMap: textures.floorBump,
+      bumpScale: 0.035,
+      roughness: 0.86,
+      metalness: 0.14,
     })
   );
   const wallMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: textures.wallColor,
-      roughness: 0.72,
-      metalness: 0.25,
+      bumpMap: textures.wallBump,
+      bumpScale: 0.045,
+      roughness: 0.68,
+      metalness: 0.28,
     })
   );
   const steelMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0x3b4454,
-      roughness: 0.42,
-      metalness: 0.75,
+      roughness: 0.38,
+      metalness: 0.78,
     })
   );
   const darkMetalMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0x1e242e,
-      roughness: 0.35,
-      metalness: 0.85,
+      roughness: 0.32,
+      metalness: 0.88,
     })
   );
   const crateMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: textures.crateColor,
-      roughness: 0.65,
-      metalness: 0.3,
+      bumpMap: textures.crateBump,
+      bumpScale: 0.04,
+      roughness: 0.62,
+      metalness: 0.32,
     })
   );
   const hazardMat = trackMat(
@@ -97,6 +103,8 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
   const concreteMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0x525b68,
+      bumpMap: textures.floorBump,
+      bumpScale: 0.025,
       roughness: 0.9,
       metalness: 0.08,
     })
@@ -104,26 +112,76 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
   const rampMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: textures.rampColor,
-      roughness: 0.48,
-      metalness: 0.65,
+      bumpMap: textures.rampBump,
+      bumpScale: 0.03,
+      roughness: 0.44,
+      metalness: 0.68,
     })
   );
   const beaconEmissive = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xf59e0b,
       emissive: 0xf59e0b,
-      emissiveIntensity: 1.8,
+      emissiveIntensity: 2.1,
       roughness: 0.3,
+    })
+  );
+  const floodPanelEmissive = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xfff3d6,
+      emissive: 0xffd28a,
+      emissiveIntensity: 2.6,
+      roughness: 0.2,
     })
   );
   const cyanEmissive = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
       emissive: 0x0284c7,
-      emissiveIntensity: 1.6,
+      emissiveIntensity: 1.8,
       roughness: 0.3,
     })
   );
+
+  // Procedural Tactical Twilight Sky Dome (visual atmosphere only, excluded from raycast/collision)
+  const skyGeo = trackGeo(new THREE.SphereGeometry(148, 32, 18));
+  const skyMat = trackMat(
+    new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      vertexShader: `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(wp.xyz);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vWorldDir;
+        void main() {
+          float h = clamp(vWorldDir.y, -0.2, 1.0);
+          vec3 zenith = vec3(0.03, 0.05, 0.11);
+          vec3 midSky = vec3(0.09, 0.14, 0.24);
+          vec3 horizon = vec3(0.24, 0.18, 0.16);
+          vec3 ground = vec3(0.06, 0.08, 0.12);
+          vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.26, h));
+          col = mix(col, zenith, smoothstep(0.22, 0.85, h));
+          if (h < 0.0) {
+            col = mix(horizon, ground, smoothstep(0.0, -0.18, h));
+          }
+          // Subtle warm sunset glow toward key light direction
+          vec3 sunDir = normalize(vec3(0.55, 0.22, 0.44));
+          float sunGlow = pow(max(dot(normalize(vWorldDir), sunDir), 0.0), 10.0);
+          col += vec3(0.45, 0.26, 0.12) * sunGlow;
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    })
+  );
+  const skyDome = new THREE.Mesh(skyGeo, skyMat);
+  group.add(skyDome);
 
   // Ground plane (extended beyond perimeter for skyline continuity)
   const floorMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(160, 160)), floorMat);
@@ -322,6 +380,20 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     const beacon = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.2, 0.4, 2.2)), beaconEmissive);
     beacon.position.set(px, 9.2, pz);
     group.add(beacon);
+
+    // Overhead stadium floodlight gantry angled inward toward center arena
+    const mast = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.18, 0.24, 2.4, 8)), steelMat);
+    mast.position.set(px, 10.4, pz);
+    group.add(mast);
+
+    const floodRig = new THREE.Group();
+    floodRig.position.set(px, 11.4, pz);
+    floodRig.lookAt(0, 1.5, 0);
+    const housing = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.9, 0.45)), darkMetalMat);
+    const panel = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.3, 0.62, 0.08)), floodPanelEmissive);
+    panel.position.z = 0.24;
+    floodRig.add(housing, panel);
+    group.add(floodRig);
   }
 
   // 2. Central Elevated Command Platform + Twin Ramps
@@ -401,21 +473,33 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
   );
   const towerCount = 28;
   const skylineMesh = new THREE.InstancedMesh(skylineGeo, skylineMat, towerCount);
+  const skylineTrimMesh = new THREE.InstancedMesh(skylineGeo, cyanEmissive, towerCount);
   const dummy = new THREE.Object3D();
+  const trimDummy = new THREE.Object3D();
   for (let i = 0; i < towerCount; i++) {
     const angle = (i / towerCount) * Math.PI * 2;
     const dist = 54 + (i % 3) * 10;
     const h = 16 + ((i * 17) % 28);
     const w = 6 + ((i * 7) % 8);
-    dummy.position.set(Math.cos(angle) * dist, h / 2, Math.sin(angle) * dist);
+    const tx = Math.cos(angle) * dist;
+    const tz = Math.sin(angle) * dist;
+    dummy.position.set(tx, h / 2, tz);
     dummy.scale.set(w, h, w);
     dummy.rotation.y = angle;
     dummy.updateMatrix();
     skylineMesh.setMatrixAt(i, dummy.matrix);
+
+    trimDummy.position.set(tx, h - 1.6, tz);
+    trimDummy.scale.set(w * 1.02, 0.35, w * 1.02);
+    trimDummy.rotation.y = angle;
+    trimDummy.updateMatrix();
+    skylineTrimMesh.setMatrixAt(i, trimDummy.matrix);
   }
   skylineMesh.instanceMatrix.needsUpdate = true;
   skylineMesh.computeBoundingSphere();
-  group.add(skylineMesh);
+  skylineTrimMesh.instanceMatrix.needsUpdate = true;
+  skylineTrimMesh.computeBoundingSphere();
+  group.add(skylineMesh, skylineTrimMesh);
 
   // Enemy perimeter spawn points (safe open zones away from center start)
   const spawnPoints = [

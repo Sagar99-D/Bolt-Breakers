@@ -88,6 +88,9 @@ export class RoomManager {
       onEnemyAttack: (event) => {
         this.io.to(code).emit('game:enemyAttack', event);
       },
+      onGrenadeExplode: (event) => {
+        this.io.to(code).emit('game:grenadeExplode', event);
+      },
       onPlayerUpgraded: (playerId, weapon) => {
         this.io.to(playerId).emit('game:upgraded', { weapon });
       },
@@ -154,6 +157,9 @@ export class RoomManager {
           isReloading: false,
           reloadTimer: 0,
           reloadDuration: 1,
+          grenades: 2,
+          maxGrenades: 3,
+          grenadeCooldown: 0,
         };
         sim.players.set(socket.id, player);
         sim.initPlayerState(player, 0);
@@ -237,6 +243,9 @@ export class RoomManager {
           isReloading: false,
           reloadTimer: 0,
           reloadDuration: 1,
+          grenades: 2,
+          maxGrenades: 3,
+          grenadeCooldown: 0,
         };
         room.sim.players.set(socket.id, player);
         room.sim.initPlayerState(player, slotIndex);
@@ -343,9 +352,14 @@ export class RoomManager {
         dy: number;
         dz: number;
         isAiming: boolean;
+        seenTick?: number;
       }) => {
         const room = this.getRoomForSocket(socket.id);
         if (!room || room.status !== 'playing') return;
+        const seenTick =
+          typeof payload?.seenTick === 'number' && Number.isFinite(payload.seenTick)
+            ? payload.seenTick
+            : undefined;
         room.sim.handlePlayerFire(
           socket.id,
           payload.ox,
@@ -354,7 +368,8 @@ export class RoomManager {
           payload.dx,
           payload.dy,
           payload.dz,
-          Boolean(payload.isAiming)
+          Boolean(payload.isAiming),
+          seenTick
         );
       }
     );
@@ -371,6 +386,30 @@ export class RoomManager {
       if (!room || room.status !== 'playing') return;
       room.sim.handlePlayerReload(socket.id);
     });
+
+    socket.on(
+      'player:grenade',
+      (payload: {
+        ox: number;
+        oy: number;
+        oz: number;
+        dx: number;
+        dy: number;
+        dz: number;
+      }) => {
+        const room = this.getRoomForSocket(socket.id);
+        if (!room || room.status !== 'playing') return;
+        room.sim.handlePlayerGrenade(
+          socket.id,
+          payload.ox,
+          payload.oy,
+          payload.oz,
+          payload.dx,
+          payload.dy,
+          payload.dz
+        );
+      }
+    );
 
     socket.on('disconnect', () => {
       this.leaveCurrentRoom(socket);

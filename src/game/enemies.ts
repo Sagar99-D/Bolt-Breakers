@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { ArenaData } from './arena';
+import { buildHumanoidBody, buildWorldWeaponProp } from './humanoidMesh';
 import { ProceduralTextureSet } from './textures';
 import { ENEMY_SPECS, EnemySpec, EnemyType, NetEnemyState } from './types';
 
@@ -15,6 +16,8 @@ export interface EnemyInstance {
   headMesh: THREE.Mesh;
   leftLeg: THREE.Object3D;
   rightLeg: THREE.Object3D;
+  leftKnee: THREE.Object3D;
+  rightKnee: THREE.Object3D;
   leftArm: THREE.Object3D;
   rightArm: THREE.Object3D;
   bodyMat: THREE.MeshStandardMaterial;
@@ -38,17 +41,58 @@ export class EnemyManager {
   private sharedGeos: THREE.BufferGeometry[] = [];
   private sharedMats: THREE.Material[] = [];
 
-  private darkJointMat: THREE.MeshStandardMaterial;
+  private clothMat: THREE.MeshStandardMaterial;
+  private clothFastMat: THREE.MeshStandardMaterial;
+  private gearMat: THREE.MeshStandardMaterial;
+  private skinMat: THREE.MeshStandardMaterial;
+  private weaponDarkMat: THREE.MeshStandardMaterial;
+  private weaponMetalMat: THREE.MeshStandardMaterial;
+  private accentMat: THREE.MeshStandardMaterial;
   private shadowMat: THREE.MeshBasicMaterial;
 
   constructor(scene: THREE.Scene, textures: ProceduralTextureSet) {
     this.scene = scene;
     this.textures = textures;
 
-    this.darkJointMat = new THREE.MeshStandardMaterial({
-      color: 0x1b2029,
-      roughness: 0.45,
-      metalness: 0.85,
+    this.clothMat = new THREE.MeshStandardMaterial({
+      color: 0x262d38,
+      roughness: 0.84,
+      metalness: 0.08,
+      bumpMap: this.textures.fabricBump,
+      bumpScale: 0.005,
+    });
+    this.clothFastMat = new THREE.MeshStandardMaterial({
+      color: 0x1d1c24,
+      roughness: 0.78,
+      metalness: 0.14,
+      bumpMap: this.textures.fabricBump,
+      bumpScale: 0.004,
+    });
+    this.gearMat = new THREE.MeshStandardMaterial({
+      color: 0x171b22,
+      roughness: 0.58,
+      metalness: 0.28,
+    });
+    this.skinMat = new THREE.MeshStandardMaterial({
+      color: 0xb68a6f,
+      roughness: 0.72,
+      metalness: 0.02,
+    });
+    this.weaponDarkMat = new THREE.MeshStandardMaterial({
+      color: 0x151921,
+      roughness: 0.34,
+      metalness: 0.88,
+    });
+    this.weaponMetalMat = new THREE.MeshStandardMaterial({
+      color: 0x5c6778,
+      roughness: 0.26,
+      metalness: 0.92,
+    });
+    this.accentMat = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.8,
+      roughness: 0.35,
     });
     this.shadowMat = new THREE.MeshBasicMaterial({
       map: this.textures.contactShadow,
@@ -56,13 +100,22 @@ export class EnemyManager {
       depthWrite: false,
       opacity: 0.55,
     });
-    this.sharedMats.push(this.darkJointMat, this.shadowMat);
+    this.sharedMats.push(
+      this.clothMat,
+      this.clothFastMat,
+      this.gearMat,
+      this.skinMat,
+      this.weaponDarkMat,
+      this.weaponMetalMat,
+      this.accentMat,
+      this.shadowMat
+    );
   }
 
-  private trackGeo<T extends THREE.BufferGeometry>(g: T): T {
+  private trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     this.sharedGeos.push(g);
     return g;
-  }
+  };
 
   public spawn(type: EnemyType, pos: THREE.Vector3, waveScale: number, forcedId?: number): EnemyInstance {
     const spec = ENEMY_SPECS[type];
@@ -71,26 +124,27 @@ export class EnemyManager {
     group.position.copy(pos);
 
     const armorColor =
-      type === 'fast' ? 0xd9480f : type === 'heavy' ? 0x4b553a : 0x3b6998;
+      type === 'fast' ? 0xb93818 : type === 'heavy' ? 0x4b553a : 0x3b6088;
     const visorColor =
       type === 'fast' ? 0xff4d4d : type === 'heavy' ? 0xfbbf24 : 0x38bdf8;
 
     const bodyMat = new THREE.MeshStandardMaterial({
       color: armorColor,
-      roughness: type === 'heavy' ? 0.58 : 0.38,
-      metalness: type === 'heavy' ? 0.65 : 0.72,
+      roughness: type === 'heavy' ? 0.52 : 0.42,
+      metalness: type === 'heavy' ? 0.58 : 0.48,
+      bumpMap: this.textures.fabricBump,
+      bumpScale: 0.003,
     });
     const visorMat = new THREE.MeshStandardMaterial({
       color: visorColor,
       emissive: visorColor,
-      emissiveIntensity: 1.8,
-      roughness: 0.2,
+      emissiveIntensity: 1.9,
+      roughness: 0.18,
     });
 
     const hitMeshes: THREE.Mesh[] = [];
     const s = spec.scale;
 
-    // Contact shadow grounded at y=0.02
     const shadowPlane = new THREE.Mesh(
       this.trackGeo(new THREE.PlaneGeometry(1.45 * s, 1.45 * s)),
       this.shadowMat
@@ -102,160 +156,44 @@ export class EnemyManager {
     const registerHitMesh = (mesh: THREE.Mesh, isHead: boolean) => {
       mesh.userData.enemyId = id;
       mesh.userData.isHead = isHead;
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
       hitMeshes.push(mesh);
     };
 
-    // Legs (pivoted at hip)
-    const legH = 0.72 * s;
-    const legW = (type === 'heavy' ? 0.28 : 0.19) * s;
-    const leftLeg = new THREE.Group();
-    leftLeg.position.set(-0.22 * s, legH, 0);
-    const leftLegMesh = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(legW, legH, legW * 1.15)),
-      this.darkJointMat
-    );
-    leftLegMesh.position.y = -legH / 2;
-    registerHitMesh(leftLegMesh, false);
-    leftLeg.add(leftLegMesh);
-    group.add(leftLeg);
-
-    const rightLeg = new THREE.Group();
-    rightLeg.position.set(0.22 * s, legH, 0);
-    const rightLegMesh = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(legW, legH, legW * 1.15)),
-      this.darkJointMat
-    );
-    rightLegMesh.position.y = -legH / 2;
-    registerHitMesh(rightLegMesh, false);
-    rightLeg.add(rightLegMesh);
-    group.add(rightLeg);
-
-    // Pelvis / Waist
-    const waist = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(0.54 * s, 0.18 * s, 0.36 * s)),
-      this.darkJointMat
-    );
-    waist.position.y = legH + 0.08 * s;
-    registerHitMesh(waist, false);
-    group.add(waist);
-
-    // Torso
-    const torsoW = (type === 'heavy' ? 0.88 : type === 'fast' ? 0.56 : 0.68) * s;
-    const torsoH = (type === 'heavy' ? 0.78 : 0.66) * s;
-    const torsoD = (type === 'heavy' ? 0.56 : 0.42) * s;
-    const torsoY = legH + 0.16 * s + torsoH / 2;
-
-    const torso = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(torsoW, torsoH, torsoD)),
-      bodyMat
-    );
-    torso.position.y = torsoY;
-    registerHitMesh(torso, false);
-    group.add(torso);
-
-    // Glowing Reactor Core on Chest
-    const core = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.11 * s, 0.11 * s, 0.08 * s, 12)),
-      visorMat
-    );
-    core.rotation.x = Math.PI / 2;
-    core.position.set(0, torsoY + 0.05 * s, torsoD / 2 + 0.02 * s);
-    group.add(core);
-
-    // Heavy Shoulder Pauldrons
-    if (type === 'heavy' || type === 'normal') {
-      const pauldronGeo = this.trackGeo(new THREE.BoxGeometry(0.28 * s, 0.24 * s, 0.44 * s));
-      const pL = new THREE.Mesh(pauldronGeo, bodyMat);
-      pL.position.set(-torsoW / 2 - 0.11 * s, torsoY + torsoH * 0.36, 0);
-      registerHitMesh(pL, false);
-      group.add(pL);
-
-      const pR = new THREE.Mesh(pauldronGeo, bodyMat);
-      pR.position.set(torsoW / 2 + 0.11 * s, torsoY + torsoH * 0.36, 0);
-      registerHitMesh(pR, false);
-      group.add(pR);
-    }
-
-    // Arms + Weapon Barrels
-    const armLen = 0.58 * s;
-    const leftArm = new THREE.Group();
-    leftArm.position.set(-torsoW / 2 - 0.12 * s, torsoY + torsoH * 0.22, 0);
-    const lArmMesh = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(0.16 * s, armLen, 0.18 * s)),
-      this.darkJointMat
-    );
-    lArmMesh.position.y = -armLen / 2 + 0.06 * s;
-    registerHitMesh(lArmMesh, false);
-    leftArm.add(lArmMesh);
-    group.add(leftArm);
-
-    const rightArm = new THREE.Group();
-    rightArm.position.set(torsoW / 2 + 0.12 * s, torsoY + torsoH * 0.22, 0);
-    const rArmMesh = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(0.16 * s, armLen, 0.18 * s)),
-      this.darkJointMat
-    );
-    rArmMesh.position.y = -armLen / 2 + 0.06 * s;
-    registerHitMesh(rArmMesh, false);
-    rightArm.add(rArmMesh);
+    const variant = type === 'fast' ? 'recon' : type === 'heavy' ? 'juggernaut' : 'trooper';
+    const parts = buildHumanoidBody({
+      variant,
+      scale: s,
+      materials: {
+        armorMat: bodyMat,
+        clothMat: type === 'fast' ? this.clothFastMat : this.clothMat,
+        gearMat: this.gearMat,
+        visorMat,
+        skinMat: this.skinMat,
+        weaponDarkMat: this.weaponDarkMat,
+        weaponMetalMat: this.weaponMetalMat,
+        accentMat: this.accentMat,
+      },
+      trackGeo: this.trackGeo,
+      onPartMesh: registerHitMesh,
+      rangedWeapon: spec.ranged,
+    });
 
     if (spec.ranged) {
-      const gunBarrel = new THREE.Mesh(
-        this.trackGeo(new THREE.CylinderGeometry(0.055 * s, 0.065 * s, 0.48 * s, 10)),
-        bodyMat
+      const gunProp = buildWorldWeaponProp(
+        type === 'heavy' ? 'heavy_cannon' : 'rifle',
+        this.weaponDarkMat,
+        this.weaponMetalMat,
+        visorMat,
+        this.trackGeo,
+        s
       );
-      gunBarrel.rotation.x = Math.PI / 2;
-      gunBarrel.position.set(0, -armLen * 0.65, 0.22 * s);
-      rightArm.add(gunBarrel);
-      rightArm.rotation.x = -0.35;
-    } else {
-      // Stalker dual claws
-      const clawR = new THREE.Mesh(
-        this.trackGeo(new THREE.ConeGeometry(0.08 * s, 0.34 * s, 6)),
-        visorMat
-      );
-      clawR.rotation.x = Math.PI / 2;
-      clawR.position.set(0, -armLen * 0.72, 0.2 * s);
-      rightArm.add(clawR);
-    }
-    group.add(rightArm);
-
-    // Head Hitbox (2x Headshot Damage!)
-    const headSize = (type === 'heavy' ? 0.38 : 0.34) * s;
-    const headY = torsoY + torsoH / 2 + headSize * 0.62;
-    const headMesh = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(headSize, headSize * 0.92, headSize)),
-      bodyMat
-    );
-    headMesh.position.y = headY;
-    registerHitMesh(headMesh, true);
-    group.add(headMesh);
-
-    // Glowing Visor Strip on Head
-    const visor = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(headSize * 0.86, headSize * 0.26, 0.06 * s)),
-      visorMat
-    );
-    visor.position.set(0, headY + 0.02 * s, headSize / 2 + 0.015 * s);
-    visor.userData.enemyId = id;
-    visor.userData.isHead = true;
-    hitMeshes.push(visor);
-    group.add(visor);
-
-    // Antenna fin on fast/normal bots
-    if (type !== 'heavy') {
-      const antenna = new THREE.Mesh(
-        this.trackGeo(new THREE.CylinderGeometry(0.018 * s, 0.024 * s, 0.24 * s, 6)),
-        this.darkJointMat
-      );
-      antenna.position.set(headSize * 0.3, headY + headSize * 0.56, 0);
-      group.add(antenna);
+      parts.weaponMount.add(gunProp);
     }
 
+    group.add(parts.bodyPivot);
     this.scene.add(group);
 
+    const headMesh = (parts.headGroup.children[0] as THREE.Mesh) || hitMeshes[hitMeshes.length - 1];
     const maxHp = Math.round(spec.maxHp * waveScale);
     const enemy: EnemyInstance = {
       id,
@@ -264,10 +202,12 @@ export class EnemyManager {
       group,
       hitMeshes,
       headMesh,
-      leftLeg,
-      rightLeg,
-      leftArm,
-      rightArm,
+      leftLeg: parts.leftLeg,
+      rightLeg: parts.rightLeg,
+      leftKnee: parts.leftKnee,
+      rightKnee: parts.rightKnee,
+      leftArm: parts.leftArm,
+      rightArm: parts.rightArm,
       bodyMat,
       visorMat,
       hp: maxHp,
@@ -328,7 +268,6 @@ export class EnemyManager {
     onEnemyAttack: (enemy: EnemyInstance, origin: THREE.Vector3) => void
   ): void {
     for (const e of this.enemies) {
-      // Hit flash decay
       if (e.hitFlashTimer > 0) {
         e.hitFlashTimer -= dt;
         if (e.hitFlashTimer <= 0) {
@@ -341,7 +280,6 @@ export class EnemyManager {
       const dist = _toPlayer.length();
       if (dist > 0.001) _toPlayer.divideScalar(dist);
 
-      // Face player smoothly
       const targetYaw = Math.atan2(_toPlayer.x, _toPlayer.z);
       const diff = Math.atan2(
         Math.sin(targetYaw - e.group.rotation.y),
@@ -349,14 +287,12 @@ export class EnemyManager {
       );
       e.group.rotation.y += diff * Math.min(1, dt * 8);
 
-      // Strafe timer for ranged bots
       e.strafeTimer -= dt;
       if (e.strafeTimer <= 0) {
         e.strafeTimer = 1.6 + Math.random() * 1.8;
         e.strafeSign *= -1;
       }
 
-      // Movement logic
       const eyeOrigin = new THREE.Vector3(
         e.group.position.x,
         e.group.position.y + e.spec.height * 0.72,
@@ -373,23 +309,19 @@ export class EnemyManager {
       let moveSpeed = e.spec.speed;
 
       if (!e.spec.ranged) {
-        // Fast stalker: relentless direct chase
         if (dist > 1.7) {
           _steer.copy(_toPlayer);
         }
       } else {
-        // Ranged bots advance until within comfortable range, then strafe
         const preferredDist = e.type === 'heavy' ? 12 : 9.5;
         if (dist > preferredDist || !canSee) {
           _steer.copy(_toPlayer);
         } else {
-          // Strafe perpendicular
           _steer.set(-_toPlayer.z * e.strafeSign, 0, _toPlayer.x * e.strafeSign);
           moveSpeed *= 0.6;
         }
       }
 
-      // Soft separation from other enemies
       for (const other of this.enemies) {
         if (other === e) continue;
         const dx = e.group.position.x - other.group.position.x;
@@ -408,7 +340,6 @@ export class EnemyManager {
         _steer.normalize();
       }
 
-      // Apply movement + solid obstacle sliding
       const r = e.spec.hitboxRadius;
       const vx = _steer.x * moveSpeed;
       const vz = _steer.z * moveSpeed;
@@ -443,7 +374,6 @@ export class EnemyManager {
       e.group.position.x = THREE.MathUtils.clamp(e.group.position.x, -bound, bound);
       e.group.position.z = THREE.MathUtils.clamp(e.group.position.z, -bound, bound);
 
-      // Compute floor height (ramps + walkable boxes) so enemies climb ramps smoothly
       let targetFloorY = 0;
       const ex = e.group.position.x;
       const ez = e.group.position.z;
@@ -466,27 +396,31 @@ export class EnemyManager {
       }
       e.group.position.y = THREE.MathUtils.damp(curY, targetFloorY, 14, dt);
 
-      // Walk limb animation
       const moving = _steer.lengthSq() > 0.05;
       if (moving) {
         e.walkPhase += dt * (e.type === 'fast' ? 14 : 8.5);
-        const swing = Math.sin(e.walkPhase) * 0.55;
+        const swing = Math.sin(e.walkPhase) * 0.52;
         e.leftLeg.rotation.x = swing;
         e.rightLeg.rotation.x = -swing;
-        e.leftArm.rotation.x = -swing * 0.55;
-        if (!e.spec.ranged) e.rightArm.rotation.x = swing * 0.65;
+        e.leftKnee.rotation.x = Math.max(0, -swing * 0.85);
+        e.rightKnee.rotation.x = Math.max(0, swing * 0.85);
+        if (!e.spec.ranged) {
+          e.leftArm.rotation.x = -swing * 0.6;
+          e.rightArm.rotation.x = swing * 0.6;
+        }
       } else {
         e.leftLeg.rotation.x = THREE.MathUtils.damp(e.leftLeg.rotation.x, 0, 10, dt);
         e.rightLeg.rotation.x = THREE.MathUtils.damp(e.rightLeg.rotation.x, 0, 10, dt);
+        e.leftKnee.rotation.x = THREE.MathUtils.damp(e.leftKnee.rotation.x, 0, 10, dt);
+        e.rightKnee.rotation.x = THREE.MathUtils.damp(e.rightKnee.rotation.x, 0, 10, dt);
       }
 
-      // Attack with windup telegraph
       e.attackCooldown -= dt;
       if (e.windupTimer > 0) {
         e.windupTimer -= dt;
         e.visorMat.emissiveIntensity = 4.2;
         if (e.windupTimer <= 0) {
-          e.visorMat.emissiveIntensity = 1.8;
+          e.visorMat.emissiveIntensity = 1.9;
           e.attackCooldown = e.spec.attackRate + Math.random() * 0.35;
           onEnemyAttack(e, eyeOrigin);
         }
@@ -531,18 +465,24 @@ export class EnemyManager {
         }
       }
 
-      inst.visorMat.emissiveIntensity = ne.windingUp ? 4.2 : 1.8;
+      inst.visorMat.emissiveIntensity = ne.windingUp ? 4.2 : 1.9;
 
       if (ne.moving) {
         inst.walkPhase += dt * (inst.type === 'fast' ? 14 : 8.5);
-        const swing = Math.sin(inst.walkPhase) * 0.55;
+        const swing = Math.sin(inst.walkPhase) * 0.52;
         inst.leftLeg.rotation.x = swing;
         inst.rightLeg.rotation.x = -swing;
-        inst.leftArm.rotation.x = -swing * 0.55;
-        if (!inst.spec.ranged) inst.rightArm.rotation.x = swing * 0.65;
+        inst.leftKnee.rotation.x = Math.max(0, -swing * 0.85);
+        inst.rightKnee.rotation.x = Math.max(0, swing * 0.85);
+        if (!inst.spec.ranged) {
+          inst.leftArm.rotation.x = -swing * 0.6;
+          inst.rightArm.rotation.x = swing * 0.6;
+        }
       } else {
         inst.leftLeg.rotation.x = THREE.MathUtils.damp(inst.leftLeg.rotation.x, 0, 10, dt);
         inst.rightLeg.rotation.x = THREE.MathUtils.damp(inst.rightLeg.rotation.x, 0, 10, dt);
+        inst.leftKnee.rotation.x = THREE.MathUtils.damp(inst.leftKnee.rotation.x, 0, 10, dt);
+        inst.rightKnee.rotation.x = THREE.MathUtils.damp(inst.rightKnee.rotation.x, 0, 10, dt);
       }
     }
 

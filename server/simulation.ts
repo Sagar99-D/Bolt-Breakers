@@ -7,9 +7,11 @@ import {
   DEATHMATCH_SPAWNS,
   raycastSolidBoxes,
 } from '../src/game/arenaLayout.ts';
+import { computeGrenadeSplashDamage, stepGrenadePhysics } from '../src/game/grenadePhysics.ts';
 import {
   DEATHMATCH_WIN_KILLS,
   ENEMY_SPECS,
+  GRENADE_SPEC,
   GUN_UPGRADE_TIERS,
   WEAPON_ORDER,
   WEAPON_SPECS,
@@ -20,6 +22,8 @@ import type {
   MatchType,
   NetEnemyAttackEvent,
   NetEnemyState,
+  NetGrenadeExplodeEvent,
+  NetGrenadeState,
   NetMatchEndPayload,
   NetPickupState,
   NetPlayerState,
@@ -65,6 +69,21 @@ export interface ServerPlayer {
   isReloading: boolean;
   reloadTimer: number;
   reloadDuration: number;
+  grenades: number;
+  maxGrenades: number;
+  grenadeCooldown: number;
+}
+
+interface ServerGrenade {
+  id: number;
+  ownerId: string;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  fuseRemaining: number;
 }
 
 interface ServerEnemy {
@@ -107,6 +126,7 @@ export interface SimulationCallbacks {
   onState: (snapshot: NetStateSnapshot) => void;
   onShot: (event: NetShotEvent) => void;
   onEnemyAttack: (event: NetEnemyAttackEvent) => void;
+  onGrenadeExplode: (event: NetGrenadeExplodeEvent) => void;
   onPlayerUpgraded: (playerId: string, weapon: WeaponId) => void;
   onPlayerHitFeedback: (attackerId: string, hitType: 'body' | 'head', killed: boolean) => void;
   onPlayerDamaged: (playerId: string) => void;
@@ -174,27 +194,42 @@ function rayVsVerticalCylinder(
   height: number,
   maxDist: number
 ): number | null {
-  // Check XZ circle intersection
+  // 3D capped vertical cylinder intersection (XZ circle interval intersected with Y slab interval)
   const lx = ox - cx;
   const lz = oz - cz;
   const a = dx * dx + dz * dz;
+
+  let txMin = -Infinity;
+  let txMax = Infinity;
   if (a < 1e-8) {
-    if (lx * lx + lz * lz <= radius * radius) {
-      if (oy >= baseY && oy <= baseY + height) return 0;
-    }
-    return null;
+    if (lx * lx + lz * lz > radius * radius) return null;
+  } else {
+    const b = lx * dx + lz * dz;
+    const c = lx * lx + lz * lz - radius * radius;
+    const disc = b * b - a * c;
+    if (disc < 0) return null;
+    const sqrtD = Math.sqrt(disc);
+    txMin = (-b - sqrtD) / a;
+    txMax = (-b + sqrtD) / a;
   }
-  const b = lx * dx + lz * dz;
-  const c = lx * lx + lz * lz - radius * radius;
-  const disc = b * b - a * c;
-  if (disc < 0) return null;
-  const sqrtD = Math.sqrt(disc);
-  let t = (-b - sqrtD) / a;
-  if (t < 0) t = (-b + sqrtD) / a;
-  if (t < 0 || t > maxDist) return null;
-  const hitY = oy + dy * t;
-  if (hitY < baseY || hitY > baseY + height) return null;
-  return t;
+
+  let tyMin = -Infinity;
+  let tyMax = Infinity;
+  const topY = baseY + height;
+  if (Math.abs(dy) < 1e-8) {
+    if (oy < baseY || oy > topY) return null;
+  } else {
+    const invDy = 1 / dy;
+    const t1 = (baseY - oy) * invDy;
+    const t2 = (topY - oy) * invDy;
+    tyMin = Math.min(t1, t2);
+    tyMax = Math.max(t1, t2);
+  }
+
+  const tEnter = Math.max(0, txMin, tyMin);
+  const tExit = Math.min(txMax, tyMax, maxDist);
+  if (tEnter > tExit) return null;
+  return tEnter;
 }
 
 export class RoomSimulation {
@@ -204,10 +239,17 @@ export class RoomSimulation {
   public enemies: ServerEnemy[] = [];
   private enemyProjectiles: ServerEnemyProjectile[] = [];
   private pickups: ServerPickup[] = [];
+  private grenades: ServerGrenade[] = [];
 
   private tickCount = 0;
   private nextEnemyId = 1;
   private nextPickupId = 1;
+  private nextGrenadeId = 1;
+  private poseHistory: Array<{
+    tick: number;
+    poses: Map<string, { x: number; y: number; z: number; alive: boolean; downed: boolean }>;
+  }> = [];
+  private nextFireAllowedMs = new Map<string, number>();
 
   public wave = 1;
   private waveQueue: EnemyType[] = [];
@@ -251,6 +293,9 @@ export class RoomSimulation {
     p.isReloading = false;
     p.reloadTimer = 0;
     p.reloadDuration = 1;
+    p.grenades = GRENADE_SPEC.startCount;
+    p.maxGrenades = GRENADE_SPEC.maxCount;
+    p.grenadeCooldown = 0;
   }
 
   public start(): void {
@@ -258,6 +303,9 @@ export class RoomSimulation {
     this.enemies = [];
     this.enemyProjectiles = [];
     this.pickups = [];
+    this.grenades = [];
+    this.poseHistory = [];
+    this.nextFireAllowedMs.clear();
     this.tickCount = 0;
     this.wave = 1;
     this.waveQueue = [];
@@ -267,12 +315,51 @@ export class RoomSimulation {
     for (const p of this.players.values()) {
       this.initPlayerState(p, idx++);
     }
+    this.recordPoseSnapshot();
 
     if (this.matchType === 'coop') {
       this.startWave(1);
     } else {
       this.callbacks.onBanner('DEATHMATCH — FIRST TO 40 KILLS');
     }
+  }
+
+  private recordPoseSnapshot(): void {
+    const poses = new Map<string, { x: number; y: number; z: number; alive: boolean; downed: boolean }>();
+    for (const p of this.players.values()) {
+      poses.set(p.id, {
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        alive: p.alive,
+        downed: p.downed,
+      });
+    }
+    this.poseHistory.push({ tick: this.tickCount, poses });
+    if (this.poseHistory.length > 32) {
+      this.poseHistory.shift();
+    }
+  }
+
+  private findPoseHistoryEntry(seenTick: number | undefined) {
+    if (typeof seenTick !== 'number' || !Number.isFinite(seenTick) || this.poseHistory.length === 0) {
+      return null;
+    }
+    const minTick = Math.max(0, this.tickCount - 16);
+    const targetTick = clamp(Math.round(seenTick), minTick, this.tickCount);
+    if (targetTick >= this.tickCount) return null;
+
+    let best = this.poseHistory[this.poseHistory.length - 1];
+    let bestDiff = Math.abs(best.tick - targetTick);
+    for (let i = this.poseHistory.length - 2; i >= 0; i--) {
+      const entry = this.poseHistory[i];
+      const diff = Math.abs(entry.tick - targetTick);
+      if (diff <= bestDiff) {
+        best = entry;
+        bestDiff = diff;
+      }
+    }
+    return best;
   }
 
   private startWave(waveNum: number): void {
@@ -319,8 +406,8 @@ export class RoomSimulation {
     const dx = x - p.x;
     const dz = z - p.z;
     const horizStep = Math.hypot(dx, dz);
-    if (horizStep > 3.5) {
-      const scale = 3.5 / horizStep;
+    if (horizStep > 6.0) {
+      const scale = 6.0 / horizStep;
       p.x = clamp(p.x + dx * scale, -bound, bound);
       p.z = clamp(p.z + dz * scale, -bound, bound);
     } else {
@@ -343,6 +430,7 @@ export class RoomSimulation {
     p.activeWeapon = weaponId;
     p.isReloading = false;
     p.reloadTimer = 0;
+    this.nextFireAllowedMs.delete(playerId);
   }
 
   public handlePlayerReload(playerId: string): void {
@@ -357,6 +445,119 @@ export class RoomSimulation {
     p.reloadTimer = spec.reloadTime;
   }
 
+  public handlePlayerGrenade(
+    playerId: string,
+    ox: number,
+    oy: number,
+    oz: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number
+  ): void {
+    const p = this.players.get(playerId);
+    if (!p || !p.alive || p.downed || this.ended) return;
+    if (p.grenades <= 0 || p.grenadeCooldown > 0) return;
+
+    const len = Math.hypot(dirX, dirY, dirZ);
+    if (len < 0.001 || !Number.isFinite(len)) return;
+    const fx = dirX / len;
+    const fy = dirY / len;
+    const fz = dirZ / len;
+
+    const bound = ARENA_HALF_SIZE - 0.35;
+    const eyeX = p.x;
+    const eyeY = p.y + 1.52;
+    const eyeZ = p.z;
+    const originDist = Math.hypot(ox - eyeX, oy - eyeY, oz - eyeZ);
+    const useOx = originDist < 3.2 && Number.isFinite(ox) ? clamp(ox, -bound, bound) : eyeX;
+    const useOy = originDist < 3.2 && Number.isFinite(oy) ? clamp(oy, 0.25, 15) : eyeY;
+    const useOz = originDist < 3.2 && Number.isFinite(oz) ? clamp(oz, -bound, bound) : eyeZ;
+
+    p.grenades -= 1;
+    p.grenadeCooldown = GRENADE_SPEC.cooldown;
+
+    this.grenades.push({
+      id: this.nextGrenadeId++,
+      ownerId: p.id,
+      x: useOx + fx * 0.45,
+      y: useOy + fy * 0.45,
+      z: useOz + fz * 0.45,
+      vx: fx * GRENADE_SPEC.throwSpeed,
+      vy: fy * GRENADE_SPEC.throwSpeed + GRENADE_SPEC.throwUp,
+      vz: fz * GRENADE_SPEC.throwSpeed,
+      fuseRemaining: GRENADE_SPEC.fuseTime,
+    });
+  }
+
+  private detonateGrenade(g: ServerGrenade): void {
+    this.callbacks.onGrenadeExplode({
+      id: g.id,
+      ownerId: g.ownerId,
+      x: g.x,
+      y: g.y,
+      z: g.z,
+    });
+
+    const owner = this.players.get(g.ownerId) ?? null;
+    let hitAny = false;
+    let killedAny = false;
+
+    if (this.matchType === 'coop') {
+      const victims = [...this.enemies];
+      for (const e of victims) {
+        const spec = ENEMY_SPECS[e.type];
+        const dmg = computeGrenadeSplashDamage(
+          g.x,
+          g.y,
+          g.z,
+          e.x,
+          e.y + spec.height * 0.52,
+          e.z
+        );
+        if (dmg <= 0) continue;
+        hitAny = true;
+        e.hp -= dmg;
+        if (e.hp <= 0) {
+          killedAny = true;
+          if (owner) {
+            this.onEnemyKilled(owner, e, false);
+          } else {
+            this.enemies = this.enemies.filter((x) => x.id !== e.id);
+          }
+        }
+      }
+    } else {
+      for (const target of this.players.values()) {
+        if (!target.alive || target.downed) continue;
+        let dmg = computeGrenadeSplashDamage(
+          g.x,
+          g.y,
+          g.z,
+          target.x,
+          target.y + 1.0,
+          target.z
+        );
+        if (dmg <= 0) continue;
+        if (target.id === g.ownerId) {
+          dmg = Math.round(dmg * 0.55);
+        } else {
+          hitAny = true;
+        }
+        const killed = this.applyDamageToPlayer(target, dmg);
+        if (killed && target.id !== g.ownerId) {
+          killedAny = true;
+          if (owner) {
+            this.onPvpKill(owner, target, false);
+          }
+        }
+      }
+    }
+
+    if (hitAny && owner) {
+      this.callbacks.onPlayerHitFeedback(owner.id, 'body', killedAny);
+    }
+  }
+
   public handlePlayerFire(
     playerId: string,
     ox: number,
@@ -365,11 +566,12 @@ export class RoomSimulation {
     dirX: number,
     dirY: number,
     dirZ: number,
-    isAiming: boolean
+    isAiming: boolean,
+    seenTick?: number
   ): void {
     const p = this.players.get(playerId);
     if (!p || !p.alive || p.downed || this.ended) return;
-    if (p.isReloading || p.fireCooldown > 0.02) return;
+    if (p.isReloading) return;
 
     const spec = WEAPON_SPECS[p.activeWeapon];
     const st = p.weapons[p.activeWeapon];
@@ -378,14 +580,29 @@ export class RoomSimulation {
       return;
     }
 
+    // Wall-clock jitter-tolerant fire rate gate (prevents legitimate shots from dropping
+    // between 50ms simulation ticks while capping sustained macro fire rate)
+    const now = Date.now();
+    const intervalMs = 1000 / spec.fireRate;
+    let nextAllowed = this.nextFireAllowedMs.get(playerId) ?? 0;
+    if (nextAllowed === 0 || now - nextAllowed > intervalMs) {
+      nextAllowed = now - intervalMs * 0.25;
+    } else {
+      nextAllowed = Math.min(nextAllowed, now + intervalMs);
+    }
+    if (now + intervalMs * 0.45 < nextAllowed) {
+      return;
+    }
+
     // Validate origin near player's eye position
+    const bound = ARENA_HALF_SIZE - 0.35;
     const eyeX = p.x;
     const eyeY = p.y + 1.6;
     const eyeZ = p.z;
     const originDist = Math.hypot(ox - eyeX, oy - eyeY, oz - eyeZ);
-    const useOx = originDist < 1.6 && Number.isFinite(ox) ? ox : eyeX;
-    const useOy = originDist < 1.6 && Number.isFinite(oy) ? oy : eyeY;
-    const useOz = originDist < 1.6 && Number.isFinite(oz) ? oz : eyeZ;
+    const useOx = originDist < 3.2 && Number.isFinite(ox) ? clamp(ox, -bound, bound) : eyeX;
+    const useOy = originDist < 3.2 && Number.isFinite(oy) ? clamp(oy, 0.2, 15) : eyeY;
+    const useOz = originDist < 3.2 && Number.isFinite(oz) ? clamp(oz, -bound, bound) : eyeZ;
 
     const len = Math.hypot(dirX, dirY, dirZ);
     if (len < 0.001 || !Number.isFinite(len)) return;
@@ -410,8 +627,10 @@ export class RoomSimulation {
     const uz = rx * fy - ry * fx;
 
     st.mag -= 1;
-    p.fireCooldown = Math.max(0.04, 1 / spec.fireRate - 0.02);
+    p.fireCooldown = Math.max(0.03, 1 / spec.fireRate - 0.02);
+    this.nextFireAllowedMs.set(playerId, Math.max(now, nextAllowed) + intervalMs * 0.85);
 
+    const rewindEntry = this.matchType === 'deathmatch' ? this.findPoseHistoryEntry(seenTick) : null;
     const spread = isAiming ? spec.adsSpread : spec.baseSpread;
     const tracers: NetShotEvent['tracers'] = [];
     let bestHit: 'none' | 'body' | 'head' = 'none';
@@ -502,12 +721,17 @@ export class RoomSimulation {
           }
         }
       } else {
-        // Deathmatch PvP hit detection
+        // Deathmatch PvP hit detection (with tick pose rewind for fair client aim alignment)
         let hitVictim: ServerPlayer | null = null;
         let isHead = false;
 
         for (const other of this.players.values()) {
           if (other.id === p.id || !other.alive || other.downed) continue;
+
+          const histPose = rewindEntry?.poses.get(other.id);
+          const vx = histPose && histPose.alive && !histPose.downed ? histPose.x : other.x;
+          const vy = histPose && histPose.alive && !histPose.downed ? histPose.y : other.y;
+          const vz = histPose && histPose.alive && !histPose.downed ? histPose.z : other.z;
 
           const tHead = rayVsSphere(
             useOx,
@@ -516,10 +740,10 @@ export class RoomSimulation {
             dx,
             dy,
             dz,
-            other.x,
-            other.y + 1.56,
-            other.z,
-            0.24,
+            vx,
+            vy + 1.56,
+            vz,
+            0.25,
             hitDist
           );
           if (tHead !== null && tHead < hitDist) {
@@ -536,11 +760,11 @@ export class RoomSimulation {
             dx,
             dy,
             dz,
-            other.x,
-            other.y,
-            other.z,
-            0.48,
-            1.45,
+            vx,
+            vy,
+            vz,
+            0.50,
+            1.43,
             hitDist
           );
           if (tBody !== null && tBody < hitDist) {
@@ -612,6 +836,7 @@ export class RoomSimulation {
       p.activeWeapon = targetTier.weapon;
       p.isReloading = false;
       p.reloadTimer = 0;
+      this.nextFireAllowedMs.delete(p.id);
       this.callbacks.onPlayerUpgraded(p.id, targetTier.weapon);
     }
   }
@@ -664,6 +889,8 @@ export class RoomSimulation {
         wave: this.wave,
         scoreboard: this.getSerializedPlayers(),
       });
+    } else {
+      this.callbacks.onState(this.getSnapshot());
     }
   }
 
@@ -774,6 +1001,7 @@ export class RoomSimulation {
     // 1. Update player cooldowns, reloads, Deathmatch respawns, and Co-op revives
     for (const p of this.players.values()) {
       p.fireCooldown = Math.max(0, p.fireCooldown - dt);
+      p.grenadeCooldown = Math.max(0, p.grenadeCooldown - dt);
 
       if (p.isReloading) {
         p.reloadTimer -= dt;
@@ -804,6 +1032,8 @@ export class RoomSimulation {
           p.armor = 50;
           p.alive = true;
           p.respawnTimer = 0;
+          p.grenades = GRENADE_SPEC.startCount;
+          p.grenadeCooldown = 0;
           // Refill active weapon ammo on respawn
           const wsp = WEAPON_SPECS[p.activeWeapon];
           p.weapons[p.activeWeapon] = {
@@ -874,6 +1104,7 @@ export class RoomSimulation {
           const bonus = this.wave * 150;
           for (const pl of this.players.values()) {
             pl.score += bonus;
+            pl.grenades = Math.min(pl.maxGrenades, pl.grenades + 1);
           }
           this.callbacks.onBanner(`WAVE ${this.wave} CLEARED  +${bonus}`);
           this.waveIntermissionTimer = 2.8;
@@ -1119,18 +1350,27 @@ export class RoomSimulation {
               collected = true;
               this.callbacks.onPickupCollected(pl.id, 'armor', '+30 ARMOR');
             } else if (pk.kind === 'ammo') {
-              let added = false;
+              let addedAmmo = false;
               for (const wid of WEAPON_ORDER) {
                 const st = pl.weapons[wid];
                 const wsp = WEAPON_SPECS[wid];
                 if (st.unlocked && wsp.maxReserve > 0 && st.reserve < wsp.maxReserve) {
                   st.reserve = Math.min(wsp.maxReserve, st.reserve + Math.max(2, Math.ceil(wsp.magSize * 0.8)));
-                  added = true;
+                  addedAmmo = true;
                 }
               }
-              if (added) {
+              const addedFrag = pl.grenades < pl.maxGrenades;
+              if (addedFrag) {
+                pl.grenades = Math.min(pl.maxGrenades, pl.grenades + 1);
+              }
+              if (addedAmmo || addedFrag) {
                 collected = true;
-                this.callbacks.onPickupCollected(pl.id, 'ammo', '+AMMO RESUPPLY');
+                const notice = addedFrag
+                  ? addedAmmo
+                    ? '+AMMO & +1 FRAG'
+                    : '+1 FRAG GRENADE'
+                  : '+AMMO RESUPPLY';
+                this.callbacks.onPickupCollected(pl.id, 'ammo', notice);
               }
             }
             if (collected) {
@@ -1142,7 +1382,19 @@ export class RoomSimulation {
       }
     }
 
-    // Broadcast authoritative snapshot
+    // 3. Step live frag grenades (both Co-op and Deathmatch)
+    for (let i = this.grenades.length - 1; i >= 0; i--) {
+      const g = this.grenades[i];
+      stepGrenadePhysics(g, dt);
+      g.fuseRemaining -= dt;
+      if (g.fuseRemaining <= 0) {
+        this.grenades.splice(i, 1);
+        this.detonateGrenade(g);
+      }
+    }
+
+    // Record pose snapshot for lag-compensated PvP hit checks & broadcast state
+    this.recordPoseSnapshot();
     this.callbacks.onState(this.getSnapshot());
   }
 
@@ -1178,6 +1430,8 @@ export class RoomSimulation {
         score: p.score,
         isReloading: p.isReloading,
         reloadProgress: p.isReloading ? 1 - Math.max(0, p.reloadTimer / p.reloadDuration) : 0,
+        grenades: p.grenades,
+        maxGrenades: p.maxGrenades,
       };
     });
   }
@@ -1204,6 +1458,18 @@ export class RoomSimulation {
       z: pk.z,
     }));
 
+    const grenades: NetGrenadeState[] = this.grenades.map((g) => ({
+      id: g.id,
+      ownerId: g.ownerId,
+      x: g.x,
+      y: g.y,
+      z: g.z,
+      vx: g.vx,
+      vy: g.vy,
+      vz: g.vz,
+      fuseRemaining: Math.max(0, g.fuseRemaining),
+    }));
+
     return {
       tick: this.tickCount,
       mode: this.mode,
@@ -1213,6 +1479,7 @@ export class RoomSimulation {
       players: this.getSerializedPlayers(),
       enemies,
       pickups,
+      grenades,
     };
   }
 }

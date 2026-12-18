@@ -5,6 +5,7 @@ import { GameEngine } from './game/engine';
 import { resolveInitialRoomCode, ServerProbeResult } from './game/netClient';
 import {
   GameSettings,
+  GRENADE_SPEC,
   HudSnapshot,
   LobbyRoomState,
   WEAPON_ORDER,
@@ -86,6 +87,9 @@ const INITIAL_HUD: HudSnapshot = {
   remoteLabels: [],
   scoreboard: [],
   matchWinner: null,
+  grenades: GRENADE_SPEC.startCount,
+  maxGrenades: GRENADE_SPEC.maxCount,
+  grenadeCooldown: 0,
 };
 
 export default function App() {

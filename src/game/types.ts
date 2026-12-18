@@ -56,6 +56,22 @@ export const GUN_UPGRADE_TIERS: UpgradeTier[] = [
 
 export const DEATHMATCH_WIN_KILLS = 40;
 
+export const GRENADE_SPEC = {
+  startCount: 2,
+  maxCount: 3,
+  cooldown: 0.9,
+  fuseTime: 1.5,
+  radius: 7.0,
+  innerRadius: 1.8,
+  maxDamage: 165,
+  minDamage: 32,
+  throwSpeed: 16,
+  throwUp: 3.8,
+  gravity: 24,
+  bounceRestitution: 0.42,
+  ballRadius: 0.13,
+} as const;
+
 export const WEAPON_SPECS: Record<WeaponId, WeaponSpec> = {
   pistol: {
     id: 'pistol',
@@ -342,6 +358,8 @@ export interface NetPlayerState {
   score: number;
   isReloading: boolean;
   reloadProgress: number;
+  grenades: number;
+  maxGrenades: number;
 }
 
 export interface NetEnemyState {
@@ -365,6 +383,26 @@ export interface NetPickupState {
   z: number;
 }
 
+export interface NetGrenadeState {
+  id: number;
+  ownerId: string;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  fuseRemaining: number;
+}
+
+export interface NetGrenadeExplodeEvent {
+  id: number;
+  ownerId: string;
+  x: number;
+  y: number;
+  z: number;
+}
+
 export interface NetStateSnapshot {
   tick: number;
   mode: GameMode;
@@ -374,6 +412,7 @@ export interface NetStateSnapshot {
   players: NetPlayerState[];
   enemies: NetEnemyState[];
   pickups: NetPickupState[];
+  grenades: NetGrenadeState[];
 }
 
 export interface NetShotEvent {
@@ -454,4 +493,7 @@ export interface HudSnapshot {
   remoteLabels: RemotePlayerLabelHud[];
   scoreboard: NetPlayerState[];
   matchWinner: NetMatchEndPayload | null;
+  grenades: number;
+  maxGrenades: number;
+  grenadeCooldown: number;
 }

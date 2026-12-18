@@ -221,4 +221,25 @@ export class SoundEngine {
   public playSwitch(): void {
     this.playNoise(0.045, 'bandpass', 2400, 1400, 0.14, 0, 2);
   }
+
+  public playGrenadePin(): void {
+    this.unlock();
+    this.playTone('triangle', 1420, 2100, 0.045, 0.18);
+    this.playNoise(0.055, 'bandpass', 2800, 1600, 0.16, 0.03, 2.2);
+  }
+
+  public playGrenadeBounce(intensity = 0.7): void {
+    const g = Math.max(0.04, Math.min(0.24, 0.22 * intensity));
+    this.playTone('triangle', 680, 310, 0.05, g);
+    this.playNoise(0.035, 'bandpass', 1800, 900, g * 0.7, 0, 2.8);
+  }
+
+  public playGrenadeExplosion(distFactor = 1): void {
+    this.unlock();
+    const scale = Math.max(0.18, Math.min(1.1, distFactor));
+    this.playTone('sine', 98, 22, 0.58, 0.85 * scale);
+    this.playTone('sawtooth', 145, 28, 0.38, 0.5 * scale);
+    this.playNoise(0.88, 'lowpass', 2600, 110, 0.88 * scale, 0, 0.65);
+    this.playNoise(0.2, 'bandpass', 3200, 820, 0.44 * scale, 0.01, 1.1);
+  }
 }
