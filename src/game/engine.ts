@@ -5,6 +5,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ArenaData, buildArena } from './arena';
+import { getMapLayout } from './arenaLayout';
 import { SoundEngine } from './audio';
 import { EnemyInstance, EnemyManager } from './enemies';
 import { computeGrenadeSplashDamage } from './grenadePhysics';
@@ -15,6 +16,8 @@ import { PlayerController, PlayerInputState } from './player';
 import { RemotePlayerManager } from './remotePlayers';
 import { createProceduralTextures, ProceduralTextureSet } from './textures';
 import {
+  DIFFICULTY_SPECS,
+  DifficultyLevel,
   ENEMY_SPECS,
   EnemyHealthBarHud,
   EnemyType,
@@ -25,6 +28,7 @@ import {
   GUN_UPGRADE_TIERS,
   HudSnapshot,
   LobbyRoomState,
+  MapId,
   MatchType,
   NetEnemyAttackEvent,
   NetEnemyState,
@@ -94,6 +98,8 @@ export class GameEngine {
   private onLobbyUpdate: (lobby: LobbyRoomState | null, notice?: string) => void;
   private matchType: MatchType = 'coop';
   private mode: GameMode = 'gun_upgrade';
+  private mapId: MapId = 'foundry';
+  private difficulty: DifficultyLevel = 'normal';
   private loadout: [WeaponId, WeaponId] = ['rifle', 'shotgun'];
   private pausedMatchActive = false;
   private settings: GameSettings = { sensitivity: 1.0, volume: 0.7 };
@@ -163,6 +169,7 @@ export class GameEngine {
   // Input state
   private keys = new Set<string>();
   private jumpJustPressed = false;
+  private crouchToggled = false;
   private mouseLeftDown = false;
   private mouseRightDown = false;
   private pointerLocked = false;
@@ -271,6 +278,9 @@ export class GameEngine {
         this.lobbyState = lobby;
         this.mode = lobby.mode;
         this.matchType = lobby.matchType;
+        if (lobby.mapId) {
+          this.switchArenaMap(lobby.mapId);
+        }
         this.onLobbyUpdate(lobby);
       },
       onNotice: (message) => {
@@ -428,6 +438,7 @@ export class GameEngine {
 
   private handleBlur = (): void => {
     this.keys.clear();
+    this.crouchToggled = false;
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
   };
@@ -472,6 +483,8 @@ export class GameEngine {
       } else {
         this.tryStartReload();
       }
+    } else if (e.code === 'KeyC' && !e.repeat) {
+      this.crouchToggled = !this.crouchToggled;
     } else if (e.code === 'KeyG' && !e.repeat) {
       this.tryThrowGrenade();
     } else if (this.mode === 'free_loadout') {
@@ -610,8 +623,8 @@ export class GameEngine {
     return { ok: false, error: res.error ?? 'Failed to join room.' };
   }
 
-  public setMultiplayerConfig(mode: GameMode, matchType: MatchType): void {
-    this.netClient.setRoomConfig(mode, matchType);
+  public setMultiplayerConfig(mode: GameMode, matchType: MatchType, mapId: MapId): void {
+    this.netClient.setRoomConfig(mode, matchType, mapId);
   }
 
   public setMultiplayerLoadout(loadout: [WeaponId, WeaponId]): void {
@@ -651,6 +664,7 @@ export class GameEngine {
     this.lobbyState = lobby;
     this.mode = snapshot.mode;
     this.matchType = snapshot.matchType;
+    this.switchArenaMap(snapshot.mapId ?? lobby.mapId ?? 'foundry');
     this.netMatchWinner = null;
 
     this.enemyMgr.clearAll();
@@ -659,7 +673,7 @@ export class GameEngine {
     this.latestNetGrenades = [];
     this.vfx.clearAll();
     this.remotePlayers.clearAll();
-    this.player.reset();
+    this.player.reset(getMapLayout(this.mapId).coopPlayerSpawns[0]);
 
     const me = snapshot.players.find((p) => p.id === this.netClient.id);
     if (me) {
@@ -681,6 +695,7 @@ export class GameEngine {
     this.unlockBanner = null;
     this.pickupNotice = null;
     this.keys.clear();
+    this.crouchToggled = false;
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
     this.wasAlive = true;
@@ -699,6 +714,9 @@ export class GameEngine {
     this.wave = snapshot.wave;
     this.mode = snapshot.mode;
     this.matchType = snapshot.matchType;
+    if (snapshot.mapId && snapshot.mapId !== this.arena.mapId) {
+      this.switchArenaMap(snapshot.mapId);
+    }
     this.netEnemiesRemaining = snapshot.enemiesRemaining;
     this.latestNetEnemies = snapshot.enemies;
     this.latestNetPickups = snapshot.pickups;
@@ -713,6 +731,10 @@ export class GameEngine {
         // Respawned in Deathmatch
         this.player.position.set(me.x, me.y, me.z);
         this.player.velocity.set(0, 0, 0);
+        this.crouchToggled = false;
+        this.player.isCrouching = false;
+        this.player.leanAmount = 0;
+        this.player.safeLeanOffset = 0;
       }
       this.wasAlive = me.alive;
 
@@ -804,6 +826,34 @@ export class GameEngine {
     this.emitHud();
   }
 
+  public setDifficulty(diff: DifficultyLevel): void {
+    this.difficulty = diff;
+    this.emitHud();
+  }
+
+  public setMap(mapId: MapId): void {
+    this.switchArenaMap(mapId);
+    this.emitHud();
+  }
+
+  private switchArenaMap(nextMapId: MapId): void {
+    this.mapId = nextMapId;
+    if (this.arena.mapId === nextMapId) return;
+
+    this.scene.remove(this.arena.group);
+    this.arena.dispose();
+    this.arena = buildArena(this.textures, nextMapId);
+    this.scene.add(this.arena.group);
+
+    const skyColor = nextMapId === 'cargo_depot' ? 0x10202b : 0x161f2e;
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.setHex(skyColor);
+    }
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.setHex(skyColor);
+    }
+  }
+
   public selectMode(mode: GameMode): void {
     this.isMultiplayer = false;
     this.mode = mode;
@@ -880,14 +930,16 @@ export class GameEngine {
     this.pausedMatchActive = false;
 
     this.sound.unlock();
+    this.switchArenaMap(this.mapId);
     this.enemyMgr.clearAll();
     this.pickupMgr.clearAll();
     this.grenadeMgr.clearAll();
     this.vfx.clearAll();
-    this.player.reset();
+    this.player.reset(getMapLayout(this.mapId).coopPlayerSpawns[0]);
 
+    const diffSpec = DIFFICULTY_SPECS[this.difficulty];
     this.health = this.maxHealth;
-    this.armor = 50;
+    this.armor = diffSpec.startArmor;
     this.score = 0;
     this.kills = 0;
     this.headshots = 0;
@@ -925,6 +977,7 @@ export class GameEngine {
     this.unlockBanner = null;
     this.pickupNotice = null;
     this.keys.clear();
+    this.crouchToggled = false;
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
 
@@ -955,6 +1008,7 @@ export class GameEngine {
 
   public quitToMenu(): void {
     this.pausedMatchActive = false;
+    this.crouchToggled = false;
     this.phase = 'menu';
     this.enemyMgr.clearAll();
     this.pickupMgr.clearAll();
@@ -967,7 +1021,8 @@ export class GameEngine {
 
   private startWave(waveNum: number): void {
     this.wave = waveNum;
-    const totalCount = 5 + waveNum * 3;
+    const diff = DIFFICULTY_SPECS[this.difficulty];
+    const totalCount = Math.max(4, 5 + waveNum * 3 + diff.waveCountDelta);
     const queue: EnemyType[] = [];
 
     for (let i = 0; i < totalCount; i++) {
@@ -992,7 +1047,7 @@ export class GameEngine {
 
   private onWaveCleared(): void {
     const cleared = this.wave;
-    const bonus = cleared * 150;
+    const bonus = Math.round(cleared * 150 * DIFFICULTY_SPECS[this.difficulty].scoreMult);
     this.score += bonus;
     this.grenades = Math.min(this.maxGrenades, this.grenades + 1);
     if (this.score > this.highScore) {
@@ -1090,8 +1145,10 @@ export class GameEngine {
         pos.z,
         this.player.yaw,
         this.player.pitch,
-        this.keys.has('KeyE'),
-        true
+        this.hasReviveTargetInRange() && this.keys.has('KeyE'),
+        true,
+        this.player.isCrouching,
+        this.player.leanAmount
       );
       this.netClient.sendGrenade(
         this.camera.position.x,
@@ -1138,7 +1195,8 @@ export class GameEngine {
         pos.z,
         enemy.group.position.x,
         enemy.group.position.y + enemy.spec.height * 0.52,
-        enemy.group.position.z
+        enemy.group.position.z,
+        this.mapId
       );
       if (dmg <= 0) continue;
       hitAny = true;
@@ -1211,8 +1269,10 @@ export class GameEngine {
         pos.z,
         this.player.yaw,
         this.player.pitch,
-        this.keys.has('KeyE'),
-        true
+        this.hasReviveTargetInRange() && this.keys.has('KeyE'),
+        true,
+        this.player.isCrouching,
+        this.player.leanAmount
       );
 
       _rayOrigin.copy(this.camera.position);
@@ -1259,10 +1319,12 @@ export class GameEngine {
       );
     }
 
+    const crouchSpreadMult = this.player.isCrouching ? 0.72 : 1.0;
     const baseSpread =
-      (isAiming ? spec.adsSpread : spec.baseSpread) +
-      (this.player.isMoving ? spec.moveSpreadBonus * (isAiming ? 0.35 : 1) : 0) +
-      this.recoilBloom * (isAiming ? 0.35 : 1);
+      ((isAiming ? spec.adsSpread : spec.baseSpread) +
+        (this.player.isMoving ? spec.moveSpreadBonus * (isAiming ? 0.35 : 1) : 0) +
+        this.recoilBloom * (isAiming ? 0.35 : 1)) *
+      crouchSpreadMult;
 
     // Camera axes for spread perturbation
     _rayOrigin.copy(this.camera.position);
@@ -1344,7 +1406,8 @@ export class GameEngine {
   }
 
   private handleEnemyKilled(enemy: EnemyInstance, byHeadshot: boolean): void {
-    const baseScore = enemy.spec.score + (byHeadshot ? 50 : 0);
+    const scoreMult = DIFFICULTY_SPECS[this.difficulty].scoreMult;
+    const baseScore = Math.round((enemy.spec.score + (byHeadshot ? 50 : 0)) * scoreMult);
     this.score += baseScore;
     this.kills += 1;
     if (byHeadshot) this.headshots += 1;
@@ -1585,15 +1648,30 @@ export class GameEngine {
 
       let bobX = 0;
       let bobY = 0;
+      const reviveInRange = this.hasReviveTargetInRange();
       if (canAct) {
         const wasGrounded = this.player.isGrounded;
+        const forwardHeld = this.keys.has('KeyW') || this.keys.has('ArrowUp');
+        const sprintHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+        if (sprintHeld && forwardHeld) {
+          this.crouchToggled = false;
+        }
+        const crouchHeld =
+          this.crouchToggled ||
+          this.keys.has('ControlLeft') ||
+          this.keys.has('ControlRight');
+        const leanInput =
+          (this.keys.has('KeyQ') ? -1 : 0) +
+          (this.keys.has('KeyE') && !reviveInRange ? 1 : 0);
         const input: PlayerInputState = {
-          forward: this.keys.has('KeyW') || this.keys.has('ArrowUp'),
+          forward: forwardHeld,
           backward: this.keys.has('KeyS') || this.keys.has('ArrowDown'),
           left: this.keys.has('KeyA') || this.keys.has('ArrowLeft'),
           right: this.keys.has('KeyD') || this.keys.has('ArrowRight'),
-          sprint: this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
+          sprint: sprintHeld,
           jumpPressed: this.jumpJustPressed,
+          crouch: crouchHeld,
+          lean: leanInput,
         };
         this.jumpJustPressed = false;
 
@@ -1606,6 +1684,7 @@ export class GameEngine {
         this.player.applyToCamera(this.camera, bobX, bobY);
       } else {
         this.jumpJustPressed = false;
+        this.crouchToggled = false;
         this.player.applyToCamera(this.camera, 0, -0.45);
       }
 
@@ -1638,7 +1717,7 @@ export class GameEngine {
         canAct && this.player.isSprinting
       );
 
-      // Send local pose & revive key state to server at 20Hz
+      // Send local pose, posture & revive key state to server at 20Hz
       this.poseSendAccum += dt;
       if (this.poseSendAccum >= 0.05) {
         this.poseSendAccum = 0;
@@ -1649,7 +1728,10 @@ export class GameEngine {
           pos.z,
           this.player.yaw,
           this.player.pitch,
-          canAct && this.keys.has('KeyE')
+          canAct && reviveInRange && this.keys.has('KeyE'),
+          false,
+          canAct && this.player.isCrouching,
+          canAct ? this.player.leanAmount : 0
         );
       }
 
@@ -1673,13 +1755,25 @@ export class GameEngine {
 
       // Player movement & solid collision
       const wasGrounded = this.player.isGrounded;
+      const forwardHeld = this.keys.has('KeyW') || this.keys.has('ArrowUp');
+      const sprintHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      if (sprintHeld && forwardHeld) {
+        this.crouchToggled = false;
+      }
+      const crouchHeld =
+        this.crouchToggled ||
+        this.keys.has('ControlLeft') ||
+        this.keys.has('ControlRight');
+      const leanInput = (this.keys.has('KeyQ') ? -1 : 0) + (this.keys.has('KeyE') ? 1 : 0);
       const input: PlayerInputState = {
-        forward: this.keys.has('KeyW') || this.keys.has('ArrowUp'),
+        forward: forwardHeld,
         backward: this.keys.has('KeyS') || this.keys.has('ArrowDown'),
         left: this.keys.has('KeyA') || this.keys.has('ArrowLeft'),
         right: this.keys.has('KeyD') || this.keys.has('ArrowRight'),
-        sprint: this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
+        sprint: sprintHeld,
         jumpPressed: this.jumpJustPressed,
+        crouch: crouchHeld,
+        lean: leanInput,
       };
       this.jumpJustPressed = false;
 
@@ -1731,7 +1825,13 @@ export class GameEngine {
           const nextType = this.waveQueue.shift()!;
           const spawnPt = this.pickFarthestSpawnPoint();
           const waveScale = 1 + (this.wave - 1) * 0.12;
-          this.enemyMgr.spawn(nextType, spawnPt, waveScale);
+          const diff = DIFFICULTY_SPECS[this.difficulty];
+          this.enemyMgr.spawn(nextType, spawnPt, waveScale, undefined, {
+            hpMult: diff.enemyHpMult,
+            speedMult: diff.enemySpeedMult,
+            damageMult: diff.enemyDamageMult,
+            fireRateMult: diff.enemyFireRateMult,
+          });
           this.spawnTimer = Math.max(0.45, 1.35 - this.wave * 0.08);
         }
       } else if (this.enemyMgr.enemies.length === 0) {
@@ -1746,6 +1846,8 @@ export class GameEngine {
       }
 
       // Update enemies
+      const playerEyeOffset = this.player.isCrouching ? 0.92 : 1.35;
+      const aimCenterY = this.player.isCrouching ? 0.78 : 1.25;
       this.enemyMgr.update(
         dt,
         this.player.position,
@@ -1755,13 +1857,13 @@ export class GameEngine {
           if (!enemy.spec.ranged) {
             const d = enemy.group.position.distanceTo(this.player.position);
             if (d <= enemy.spec.attackRange + 0.5) {
-              this.handlePlayerHit(enemy.spec.damage);
+              this.handlePlayerHit(enemy.damage);
             }
           } else {
             this.sound.playEnemyShot(enemy.type);
             const target = new THREE.Vector3(
               this.player.position.x + (Math.random() - 0.5) * 0.7,
-              this.player.position.y + 1.25 + (Math.random() - 0.5) * 0.4,
+              this.player.position.y + aimCenterY + (Math.random() - 0.5) * 0.4,
               this.player.position.z + (Math.random() - 0.5) * 0.7
             );
             const projSpeed = enemy.type === 'heavy' ? 22 : 27;
@@ -1769,11 +1871,12 @@ export class GameEngine {
               origin,
               target,
               projSpeed,
-              enemy.spec.damage,
+              enemy.damage,
               enemy.type === 'heavy'
             );
           }
-        }
+        },
+        playerEyeOffset
       );
 
       // Update pickups, grenades & VFX
@@ -1786,9 +1889,10 @@ export class GameEngine {
             this.sound.playGrenadeBounce(intensity * (1 - d / 28));
           }
         },
-        this.handleLocalGrenadeDetonate
+        this.handleLocalGrenadeDetonate,
+        this.mapId
       );
-      this.vfx.update(dt, this.player.position, this.arena, this.handlePlayerHit);
+      this.vfx.update(dt, this.player.position, this.arena, this.handlePlayerHit, this.player.height);
     }
 
     // Timers for HUD banners & flashes
@@ -1866,6 +1970,21 @@ export class GameEngine {
       });
     }
     return bars;
+  }
+
+  private hasReviveTargetInRange(): boolean {
+    if (!this.isMultiplayer || this.matchType !== 'coop') return false;
+    for (const rig of this.remotePlayers.getRemoteStates()) {
+      const st = rig.state;
+      if (!st.alive || !st.downed) continue;
+      const dist = Math.hypot(
+        rig.group.position.x - this.player.position.x,
+        rig.group.position.y - this.player.position.y,
+        rig.group.position.z - this.player.position.z
+      );
+      if (dist < 3.15) return true;
+    }
+    return false;
   }
 
   private computeRemotePlayerLabels(): {
@@ -1952,10 +2071,12 @@ export class GameEngine {
     const spec = WEAPON_SPECS[this.activeWeapon];
     const isAiming = this.mouseRightDown && !this.isReloading && this.phase === 'playing';
     const isSniperScoped = this.activeWeapon === 'sniper' && isAiming;
+    const crouchSpreadMult = this.player.isCrouching ? 0.72 : 1.0;
     const spreadRad =
-      (isAiming ? spec.adsSpread : spec.baseSpread) +
-      (this.player.isMoving ? spec.moveSpreadBonus : 0) +
-      this.recoilBloom;
+      ((isAiming ? spec.adsSpread : spec.baseSpread) +
+        (this.player.isMoving ? spec.moveSpreadBonus : 0) +
+        this.recoilBloom) *
+      crouchSpreadMult;
 
     const reloadProgress = this.isMultiplayer
       ? this.netReloadProgress
@@ -2002,8 +2123,12 @@ export class GameEngine {
       roomCode: this.lobbyState?.code ?? null,
       matchType: this.matchType,
       mode: this.mode,
+      mapId: this.mapId,
+      difficulty: this.difficulty,
       loadout: [...this.loadout] as [WeaponId, WeaponId],
       canResumeMatch: this.pausedMatchActive,
+      crouching: this.player.isCrouching,
+      lean: this.player.leanAmount,
       health: Math.ceil(this.health),
       maxHealth: this.maxHealth,
       armor: Math.ceil(this.armor),

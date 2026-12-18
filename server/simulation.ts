@@ -1,12 +1,4 @@
-import {
-  ARENA_ENEMY_SPAWNS,
-  ARENA_HALF_SIZE,
-  ARENA_RAMPS,
-  ARENA_WALL_BOXES,
-  COOP_PLAYER_SPAWNS,
-  DEATHMATCH_SPAWNS,
-  raycastSolidBoxes,
-} from '../src/game/arenaLayout.ts';
+import { getMapLayout, raycastSolidBoxes } from '../src/game/arenaLayout.ts';
 import { computeGrenadeSplashDamage, stepGrenadePhysics } from '../src/game/grenadePhysics.ts';
 import {
   DEATHMATCH_WIN_KILLS,
@@ -19,6 +11,7 @@ import {
 import type {
   EnemyType,
   GameMode,
+  MapId,
   MatchType,
   NetEnemyAttackEvent,
   NetEnemyState,
@@ -48,6 +41,8 @@ export interface ServerPlayer {
   z: number;
   yaw: number;
   pitch: number;
+  crouching: boolean;
+  lean: number;
   activeWeapon: WeaponId;
   loadout: [WeaponId, WeaponId];
   weapons: Record<WeaponId, ServerWeaponState>;
@@ -235,6 +230,7 @@ function rayVsVerticalCylinder(
 export class RoomSimulation {
   public mode: GameMode;
   public matchType: MatchType;
+  public mapId: MapId;
   public players = new Map<string, ServerPlayer>();
   public enemies: ServerEnemy[] = [];
   private enemyProjectiles: ServerEnemyProjectile[] = [];
@@ -247,7 +243,19 @@ export class RoomSimulation {
   private nextGrenadeId = 1;
   private poseHistory: Array<{
     tick: number;
-    poses: Map<string, { x: number; y: number; z: number; alive: boolean; downed: boolean }>;
+    poses: Map<
+      string,
+      {
+        x: number;
+        y: number;
+        z: number;
+        yaw: number;
+        crouching: boolean;
+        lean: number;
+        alive: boolean;
+        downed: boolean;
+      }
+    >;
   }> = [];
   private nextFireAllowedMs = new Map<string, number>();
 
@@ -259,20 +267,30 @@ export class RoomSimulation {
 
   private callbacks: SimulationCallbacks;
 
-  constructor(mode: GameMode, matchType: MatchType, callbacks: SimulationCallbacks) {
+  constructor(
+    mode: GameMode,
+    matchType: MatchType,
+    callbacks: SimulationCallbacks,
+    mapId: MapId = 'foundry'
+  ) {
     this.mode = mode;
     this.matchType = matchType;
     this.callbacks = callbacks;
+    this.mapId = mapId;
   }
 
   public initPlayerState(p: ServerPlayer, index: number): void {
-    const spawnList = this.matchType === 'deathmatch' ? DEATHMATCH_SPAWNS : COOP_PLAYER_SPAWNS;
+    const layout = getMapLayout(this.mapId);
+    const spawnList =
+      this.matchType === 'deathmatch' ? layout.deathmatchSpawns : layout.coopPlayerSpawns;
     const sp = spawnList[index % spawnList.length];
     p.x = sp.x;
     p.y = sp.y;
     p.z = sp.z;
     p.yaw = 0;
     p.pitch = 0;
+    p.crouching = false;
+    p.lean = 0;
     p.weapons = createInitialWeapons(this.mode, p.loadout);
     p.activeWeapon = this.mode === 'free_loadout' ? p.loadout[0] : 'pistol';
     p.health = 100;
@@ -325,12 +343,27 @@ export class RoomSimulation {
   }
 
   private recordPoseSnapshot(): void {
-    const poses = new Map<string, { x: number; y: number; z: number; alive: boolean; downed: boolean }>();
+    const poses = new Map<
+      string,
+      {
+        x: number;
+        y: number;
+        z: number;
+        yaw: number;
+        crouching: boolean;
+        lean: number;
+        alive: boolean;
+        downed: boolean;
+      }
+    >();
     for (const p of this.players.values()) {
       poses.set(p.id, {
         x: p.x,
         y: p.y,
         z: p.z,
+        yaw: p.yaw,
+        crouching: p.crouching,
+        lean: p.lean,
         alive: p.alive,
         downed: p.downed,
       });
@@ -393,7 +426,9 @@ export class RoomSimulation {
     z: number,
     yaw: number,
     pitch: number,
-    reviveHeld: boolean
+    reviveHeld: boolean,
+    crouching = false,
+    lean = 0
   ): void {
     const p = this.players.get(playerId);
     if (!p || !p.alive || p.downed || this.ended) return;
@@ -402,7 +437,7 @@ export class RoomSimulation {
     if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return;
 
     // Anti-teleport / arena bounds clamp
-    const bound = ARENA_HALF_SIZE - 0.55;
+    const bound = getMapLayout(this.mapId).halfSize - 0.55;
     const dx = x - p.x;
     const dz = z - p.z;
     const horizStep = Math.hypot(dx, dz);
@@ -418,6 +453,8 @@ export class RoomSimulation {
     p.yaw = yaw;
     p.pitch = clamp(pitch, -1.55, 1.55);
     p.reviveHeld = Boolean(reviveHeld);
+    p.crouching = Boolean(crouching);
+    p.lean = Number.isFinite(lean) ? clamp(lean, -1, 1) : 0;
   }
 
   public handlePlayerSwitch(playerId: string, weaponId: WeaponId): void {
@@ -464,7 +501,7 @@ export class RoomSimulation {
     const fy = dirY / len;
     const fz = dirZ / len;
 
-    const bound = ARENA_HALF_SIZE - 0.35;
+    const bound = getMapLayout(this.mapId).halfSize - 0.35;
     const eyeX = p.x;
     const eyeY = p.y + 1.52;
     const eyeZ = p.z;
@@ -512,7 +549,8 @@ export class RoomSimulation {
           g.z,
           e.x,
           e.y + spec.height * 0.52,
-          e.z
+          e.z,
+          this.mapId
         );
         if (dmg <= 0) continue;
         hitAny = true;
@@ -535,7 +573,8 @@ export class RoomSimulation {
           g.z,
           target.x,
           target.y + 1.0,
-          target.z
+          target.z,
+          this.mapId
         );
         if (dmg <= 0) continue;
         if (target.id === g.ownerId) {
@@ -595,9 +634,10 @@ export class RoomSimulation {
     }
 
     // Validate origin near player's eye position
-    const bound = ARENA_HALF_SIZE - 0.35;
+    const layout = getMapLayout(this.mapId);
+    const bound = layout.halfSize - 0.35;
     const eyeX = p.x;
-    const eyeY = p.y + 1.6;
+    const eyeY = p.y + (p.crouching ? 0.98 : 1.6);
     const eyeZ = p.z;
     const originDist = Math.hypot(ox - eyeX, oy - eyeY, oz - eyeZ);
     const useOx = originDist < 3.2 && Number.isFinite(ox) ? clamp(ox, -bound, bound) : eyeX;
@@ -649,7 +689,16 @@ export class RoomSimulation {
       dy /= dLen;
       dz /= dLen;
 
-      const worldDist = raycastSolidBoxes(useOx, useOy, useOz, dx, dy, dz, spec.range);
+      const worldDist = raycastSolidBoxes(
+        useOx,
+        useOy,
+        useOz,
+        dx,
+        dy,
+        dz,
+        spec.range,
+        layout.boxes
+      );
       let hitDist = worldDist;
       let hitType: 'none' | 'world' | 'body' | 'head' = worldDist < spec.range ? 'world' : 'none';
 
@@ -729,9 +778,23 @@ export class RoomSimulation {
           if (other.id === p.id || !other.alive || other.downed) continue;
 
           const histPose = rewindEntry?.poses.get(other.id);
-          const vx = histPose && histPose.alive && !histPose.downed ? histPose.x : other.x;
-          const vy = histPose && histPose.alive && !histPose.downed ? histPose.y : other.y;
-          const vz = histPose && histPose.alive && !histPose.downed ? histPose.z : other.z;
+          const useHist = Boolean(histPose && histPose.alive && !histPose.downed);
+          const vx = useHist ? histPose!.x : other.x;
+          const vy = useHist ? histPose!.y : other.y;
+          const vz = useHist ? histPose!.z : other.z;
+          const vYaw = useHist ? histPose!.yaw : other.yaw;
+          const vCrouch = useHist ? histPose!.crouching : other.crouching;
+          const vLean = useHist ? histPose!.lean : other.lean;
+
+          const leanOffset = vLean * 0.24;
+          const rightX = Math.cos(vYaw);
+          const rightZ = -Math.sin(vYaw);
+          const headX = vx + rightX * leanOffset;
+          const headZ = vz + rightZ * leanOffset;
+          const headY = vy + (vCrouch ? 1.04 : 1.56);
+          const bodyX = vx + rightX * leanOffset * 0.45;
+          const bodyZ = vz + rightZ * leanOffset * 0.45;
+          const bodyHeight = vCrouch ? 0.95 : 1.43;
 
           const tHead = rayVsSphere(
             useOx,
@@ -740,9 +803,9 @@ export class RoomSimulation {
             dx,
             dy,
             dz,
-            vx,
-            vy + 1.56,
-            vz,
+            headX,
+            headY,
+            headZ,
             0.25,
             hitDist
           );
@@ -760,11 +823,11 @@ export class RoomSimulation {
             dx,
             dy,
             dz,
-            vx,
+            bodyX,
             vy,
-            vz,
+            bodyZ,
             0.50,
-            1.43,
+            bodyHeight,
             hitDist
           );
           if (tBody !== null && tBody < hitDist) {
@@ -886,6 +949,7 @@ export class RoomSimulation {
         winnerName: killer.name,
         matchType: this.matchType,
         mode: this.mode,
+        mapId: this.mapId,
         wave: this.wave,
         scoreboard: this.getSerializedPlayers(),
       });
@@ -944,6 +1008,7 @@ export class RoomSimulation {
           winnerName: null,
           matchType: this.matchType,
           mode: this.mode,
+          mapId: this.mapId,
           wave: this.wave,
           scoreboard: this.getSerializedPlayers(),
         });
@@ -955,8 +1020,9 @@ export class RoomSimulation {
   }
 
   private getFloorHeightForEnemy(x: number, z: number, curY: number, r: number): number {
+    const layout = getMapLayout(this.mapId);
     let bestY = 0;
-    for (const ramp of ARENA_RAMPS) {
+    for (const ramp of layout.ramps) {
       if (x >= ramp.minX && x <= ramp.maxX && z >= ramp.minZ && z <= ramp.maxZ) {
         let t = 0;
         if (ramp.climbDir === '+x') t = (x - ramp.minX) / (ramp.maxX - ramp.minX);
@@ -967,7 +1033,7 @@ export class RoomSimulation {
         if (ry <= curY + 0.7 && ry > bestY) bestY = ry;
       }
     }
-    for (const box of ARENA_WALL_BOXES) {
+    for (const box of layout.boxes) {
       if (x + r > box.minX && x - r < box.maxX && z + r > box.minZ && z - r < box.maxZ) {
         if (box.maxY <= curY + 0.5 && box.maxY > bestY) bestY = box.maxY;
       }
@@ -997,6 +1063,7 @@ export class RoomSimulation {
   public step(dt: number): void {
     if (this.ended || this.players.size === 0) return;
     this.tickCount += 1;
+    const layout = getMapLayout(this.mapId);
 
     // 1. Update player cooldowns, reloads, Deathmatch respawns, and Co-op revives
     for (const p of this.players.values()) {
@@ -1024,13 +1091,15 @@ export class RoomSimulation {
         p.respawnTimer -= dt;
         if (p.respawnTimer <= 0) {
           const others = Array.from(this.players.values()).filter((o) => o.id !== p.id && o.alive);
-          const sp = this.pickFarthestSpawn(others, DEATHMATCH_SPAWNS);
+          const sp = this.pickFarthestSpawn(others, layout.deathmatchSpawns);
           p.x = sp.x;
           p.y = sp.y;
           p.z = sp.z;
           p.health = p.maxHealth;
           p.armor = 50;
           p.alive = true;
+          p.crouching = false;
+          p.lean = 0;
           p.respawnTimer = 0;
           p.grenades = GRENADE_SPEC.startCount;
           p.grenadeCooldown = 0;
@@ -1078,7 +1147,7 @@ export class RoomSimulation {
         if (this.spawnTimer <= 0 && this.enemies.length < 16) {
           const type = this.waveQueue.shift()!;
           const standing = Array.from(this.players.values()).filter((p) => p.alive && !p.downed);
-          const sp = this.pickFarthestSpawn(standing, ARENA_ENEMY_SPAWNS);
+          const sp = this.pickFarthestSpawn(standing, layout.enemySpawns);
           const spec = ENEMY_SPECS[type];
           const waveScale = 1 + (this.wave - 1) * 0.14;
           const maxHp = Math.round(spec.maxHp * waveScale);
@@ -1147,7 +1216,7 @@ export class RoomSimulation {
         }
 
         const eyeY = e.y + spec.height * 0.72;
-        const pAimY = target.y + 1.35;
+        const pAimY = target.y + (target.crouching ? 0.92 : 1.35);
         const losVecX = target.x - e.x;
         const losVecY = pAimY - eyeY;
         const losVecZ = target.z - e.z;
@@ -1159,7 +1228,8 @@ export class RoomSimulation {
           losVecX / losDist,
           losVecY / losDist,
           losVecZ / losDist,
-          losDist
+          losDist,
+          layout.boxes
         );
         const canSee = dist < spec.attackRange + 6 && wallDist >= losDist - 0.15;
 
@@ -1206,7 +1276,7 @@ export class RoomSimulation {
 
         const r = spec.hitboxRadius;
         e.x += sx * spd * dt;
-        for (const box of ARENA_WALL_BOXES) {
+        for (const box of layout.boxes) {
           if (box.minY < 1.8 && box.maxY > 0.25) {
             if (e.z + r > box.minZ && e.z - r < box.maxZ && e.x + r > box.minX && e.x - r < box.maxX) {
               const pL = box.minX - r - e.x;
@@ -1216,7 +1286,7 @@ export class RoomSimulation {
           }
         }
         e.z += sz * spd * dt;
-        for (const box of ARENA_WALL_BOXES) {
+        for (const box of layout.boxes) {
           if (box.minY < 1.8 && box.maxY > 0.25) {
             if (e.x + r > box.minX && e.x - r < box.maxX && e.z + r > box.minZ && e.z - r < box.maxZ) {
               const pB = box.minZ - r - e.z;
@@ -1226,7 +1296,7 @@ export class RoomSimulation {
           }
         }
 
-        const bound = ARENA_HALF_SIZE - r - 0.3;
+        const bound = layout.halfSize - r - 0.3;
         e.x = clamp(e.x, -bound, bound);
         e.z = clamp(e.z, -bound, bound);
         const floorY = this.getFloorHeightForEnemy(e.x, e.z, e.y, r);
@@ -1303,8 +1373,9 @@ export class RoomSimulation {
           for (const pl of standingPlayers) {
             const px = pr.x - pl.x;
             const pz = pr.z - pl.z;
-            const py = pr.y - (pl.y + 1.0);
-            if (px * px + pz * pz < 0.58 * 0.58 && Math.abs(py) < 0.98) {
+            const py = pr.y - (pl.y + (pl.crouching ? 0.62 : 1.0));
+            const halfH = pl.crouching ? 0.64 : 0.98;
+            if (px * px + pz * pz < 0.58 * 0.58 && Math.abs(py) < halfH) {
               this.applyDamageToPlayer(pl, pr.damage);
               remove = true;
               break;
@@ -1312,7 +1383,7 @@ export class RoomSimulation {
           }
         }
         if (!remove) {
-          for (const box of ARENA_WALL_BOXES) {
+          for (const box of layout.boxes) {
             if (
               pr.x > box.minX &&
               pr.x < box.maxX &&
@@ -1385,7 +1456,7 @@ export class RoomSimulation {
     // 3. Step live frag grenades (both Co-op and Deathmatch)
     for (let i = this.grenades.length - 1; i >= 0; i--) {
       const g = this.grenades[i];
-      stepGrenadePhysics(g, dt);
+      stepGrenadePhysics(g, dt, this.mapId);
       g.fuseRemaining -= dt;
       if (g.fuseRemaining <= 0) {
         this.grenades.splice(i, 1);
@@ -1411,6 +1482,8 @@ export class RoomSimulation {
         z: p.z,
         yaw: p.yaw,
         pitch: p.pitch,
+        crouching: p.crouching,
+        lean: p.lean,
         activeWeapon: p.activeWeapon,
         loadout: [p.loadout[0], p.loadout[1]],
         mag: st.mag,
@@ -1474,6 +1547,7 @@ export class RoomSimulation {
       tick: this.tickCount,
       mode: this.mode,
       matchType: this.matchType,
+      mapId: this.mapId,
       wave: this.wave,
       enemiesRemaining: this.enemies.length + this.waveQueue.length,
       players: this.getSerializedPlayers(),

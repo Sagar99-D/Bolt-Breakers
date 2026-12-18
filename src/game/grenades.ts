@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { stepGrenadePhysics } from './grenadePhysics';
-import { GRENADE_SPEC, NetGrenadeState } from './types';
+import { GRENADE_SPEC, MapId, NetGrenadeState } from './types';
 
 interface GrenadeMeshRig {
   group: THREE.Group;
@@ -178,11 +178,12 @@ export class GrenadeManager {
   public updateLocal(
     dt: number,
     onBounce: (pos: THREE.Vector3, intensity: number) => void,
-    onDetonate: (pos: THREE.Vector3) => void
+    onDetonate: (pos: THREE.Vector3) => void,
+    mapId: MapId = 'foundry'
   ): void {
     for (let i = this.localGrenades.length - 1; i >= 0; i--) {
       const g = this.localGrenades[i];
-      const bounceIntensity = stepGrenadePhysics(g, dt);
+      const bounceIntensity = stepGrenadePhysics(g, dt, mapId);
       if (bounceIntensity > 0) {
         onBounce(new THREE.Vector3(g.x, g.y, g.z), bounceIntensity);
       }

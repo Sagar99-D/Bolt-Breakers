@@ -36,8 +36,12 @@ const INITIAL_HUD: HudSnapshot = {
   roomCode: null,
   matchType: 'coop',
   mode: 'gun_upgrade',
+  mapId: 'foundry',
+  difficulty: 'normal',
   loadout: ['rifle', 'shotgun'],
   canResumeMatch: false,
+  crouching: false,
+  lean: 0,
   health: 100,
   maxHealth: 100,
   armor: 50,
@@ -206,8 +210,8 @@ export default function App() {
             ? engineRef.current.joinMultiplayerRoom(code, name)
             : Promise.resolve({ ok: false, error: 'Engine not ready.' })
         }
-        onSetMpConfig={(mode, matchType) =>
-          engineRef.current?.setMultiplayerConfig(mode, matchType)
+        onSetMpConfig={(mode, matchType, mapId) =>
+          engineRef.current?.setMultiplayerConfig(mode, matchType, mapId)
         }
         onSetMpLoadout={(guns) => engineRef.current?.setMultiplayerLoadout(guns)}
         onStartMpMatch={() => engineRef.current?.startMultiplayerRoomMatch()}
@@ -216,6 +220,8 @@ export default function App() {
           setMpNotice(null);
           engineRef.current?.leaveMultiplayerRoom();
         }}
+        onSelectMap={(mapId) => engineRef.current?.setMap(mapId)}
+        onSelectDifficulty={(diff) => engineRef.current?.setDifficulty(diff)}
         onSelectMode={(mode) => engineRef.current?.selectMode(mode)}
         onConfirmLoadout={(guns) => engineRef.current?.confirmLoadout(guns)}
         onOpenLoadoutFromPause={() => engineRef.current?.openLoadoutSelect(true)}

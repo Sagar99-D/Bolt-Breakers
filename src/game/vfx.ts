@@ -275,7 +275,8 @@ export class VfxManager {
     dt: number,
     playerPos: THREE.Vector3,
     arena: ArenaData,
-    onPlayerHit: (damage: number) => void
+    onPlayerHit: (damage: number) => void,
+    playerHeight = 1.75
   ): void {
     // Tracers
     for (let i = this.tracers.length - 1; i >= 0; i--) {
@@ -350,8 +351,9 @@ export class VfxManager {
       if (!remove) {
         const px = p.mesh.position.x - playerPos.x;
         const pz = p.mesh.position.z - playerPos.z;
-        const py = p.mesh.position.y - (playerPos.y + 1.0);
-        if (px * px + pz * pz < 0.55 * 0.55 && Math.abs(py) < 0.95) {
+        const py = p.mesh.position.y - (playerPos.y + playerHeight * 0.57);
+        const halfH = playerHeight * 0.54;
+        if (px * px + pz * pz < 0.55 * 0.55 && Math.abs(py) < halfH) {
           onPlayerHit(p.damage);
           this.spawnImpactSparks(p.mesh.position, 4, false);
           remove = true;

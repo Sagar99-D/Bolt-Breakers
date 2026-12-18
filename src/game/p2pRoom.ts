@@ -4,6 +4,7 @@ import {
   WEAPON_ORDER,
   type GameMode,
   type LobbyRoomState,
+  type MapId,
   type MatchType,
   type NetEnemyAttackEvent,
   type NetGrenadeExplodeEvent,
@@ -63,7 +64,7 @@ type P2PMessage =
   | { type: 'game:banner'; banner: string }
   | { type: 'match:ended'; payload: NetMatchEndPayload }
   | { type: 'player:ping' }
-  | { type: 'player:pose'; x: number; y: number; z: number; yaw: number; pitch: number; reviveHeld: boolean }
+  | { type: 'player:pose'; x: number; y: number; z: number; yaw: number; pitch: number; reviveHeld: boolean; crouching?: boolean; lean?: number }
   | { type: 'player:fire'; ox: number; oy: number; oz: number; dx: number; dy: number; dz: number; isAiming: boolean; seenTick?: number }
   | { type: 'player:switch'; weaponId: WeaponId }
   | { type: 'player:reload' }
@@ -155,6 +156,7 @@ export class P2PRoomTransport {
   private status: 'lobby' | 'playing' | 'ended' = 'lobby';
   private mode: GameMode = 'gun_upgrade';
   private matchType: MatchType = 'coop';
+  private mapId: MapId = 'foundry';
   private sim: RoomSimulation | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -215,7 +217,7 @@ export class P2PRoomTransport {
     this.visibilityListener = null;
   }
 
-  private createSimulation(mode: GameMode, matchType: MatchType): RoomSimulation {
+  private createSimulation(mode: GameMode, matchType: MatchType, mapId: MapId): RoomSimulation {
     return new RoomSimulation(mode, matchType, {
       onState: (snapshot) => {
         this.handlers.onGameState(snapshot);
@@ -274,7 +276,7 @@ export class P2PRoomTransport {
         this.handlers.onMatchEnded(payload);
         this.broadcast({ type: 'match:ended', payload }, true);
       },
-    });
+    }, mapId);
   }
 
   private getLobbyState(): LobbyRoomState {
@@ -284,6 +286,7 @@ export class P2PRoomTransport {
       status: this.status,
       mode: this.mode,
       matchType: this.matchType,
+      mapId: this.mapId,
       players: this.sim
         ? Array.from(this.sim.players.values()).map((p) => ({
             id: p.id,
@@ -313,6 +316,8 @@ export class P2PRoomTransport {
       z: 0,
       yaw: 0,
       pitch: 0,
+      crouching: false,
+      lean: 0,
       activeWeapon: 'pistol',
       loadout: ['rifle', 'shotgun'],
       weapons: {} as ServerPlayer['weapons'],
@@ -526,7 +531,9 @@ export class P2PRoomTransport {
         msg.z,
         msg.yaw,
         msg.pitch,
-        Boolean(msg.reviveHeld)
+        Boolean(msg.reviveHeld),
+        Boolean(msg.crouching),
+        isFiniteInRange(msg.lean, -1, 1) ? msg.lean : 0
       );
       return;
     }
@@ -691,10 +698,11 @@ export class P2PRoomTransport {
         this.status = 'lobby';
         this.mode = 'gun_upgrade';
         this.matchType = 'coop';
+        this.mapId = 'foundry';
         this.clientTokens.clear();
         this.clientLastSeen.clear();
 
-        const sim = this.createSimulation(this.mode, this.matchType);
+        const sim = this.createSimulation(this.mode, this.matchType, this.mapId);
         const hostName = sanitizeName(playerName, 1);
         const hostPlayer = this.makeServerPlayer(hostId, hostName, true, 0, sim);
         sim.players.set(hostId, hostPlayer);
@@ -1010,12 +1018,14 @@ export class P2PRoomTransport {
     return { ok: false, error: lastError };
   }
 
-  public setRoomConfig(mode: GameMode, matchType: MatchType): void {
+  public setRoomConfig(mode: GameMode, matchType: MatchType, mapId: MapId): void {
     if (!this.isHost || !this.sim || this.status === 'playing') return;
     if (mode === 'gun_upgrade' || mode === 'free_loadout') this.mode = mode;
     if (matchType === 'coop' || matchType === 'deathmatch') this.matchType = matchType;
+    if (mapId === 'foundry' || mapId === 'cargo_depot') this.mapId = mapId;
     this.sim.mode = this.mode;
     this.sim.matchType = this.matchType;
+    this.sim.mapId = this.mapId;
     const state = this.getLobbyState();
     this.handlers.onLobbyState(state);
     this.broadcast({ type: 'room:state', state }, true);
@@ -1046,6 +1056,7 @@ export class P2PRoomTransport {
     this.status = 'playing';
     this.sim.mode = this.mode;
     this.sim.matchType = this.matchType;
+    this.sim.mapId = this.mapId;
     this.sim.start();
 
     const lobby = this.getLobbyState();
@@ -1077,16 +1088,18 @@ export class P2PRoomTransport {
     yaw: number,
     pitch: number,
     reviveHeld: boolean,
-    force = false
+    force = false,
+    crouching = false,
+    lean = 0
   ): void {
     if (this.isHost && this.sim && this.status === 'playing') {
-      this.sim.handlePlayerPose(this.localId, x, y, z, yaw, pitch, reviveHeld);
+      this.sim.handlePlayerPose(this.localId, x, y, z, yaw, pitch, reviveHeld, crouching, lean);
     } else if (!this.isHost && this.client?.connected) {
       const now = Date.now();
       if (!force && now - this.lastPoseSentAt < 45) return;
       this.lastPoseSentAt = now;
       this.sendToHost(
-        { type: 'player:pose', x, y, z, yaw, pitch, reviveHeld },
+        { type: 'player:pose', x, y, z, yaw, pitch, reviveHeld, crouching, lean },
         force
       );
     }

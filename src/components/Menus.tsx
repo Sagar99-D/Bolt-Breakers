@@ -2,11 +2,17 @@ import { useEffect, useState } from 'react';
 import { resolveInitialRoomCode, ServerProbeResult } from '../game/netClient';
 import {
   DEATHMATCH_WIN_KILLS,
+  DIFFICULTY_ORDER,
+  DIFFICULTY_SPECS,
+  DifficultyLevel,
   GameMode,
   GameSettings,
   GUN_UPGRADE_TIERS,
   HudSnapshot,
   LobbyRoomState,
+  MAP_ORDER,
+  MAP_SPECS,
+  MapId,
   MatchType,
   WEAPON_ORDER,
   WEAPON_SPECS,
@@ -30,11 +36,13 @@ interface MenusProps {
   onOpenMultiplayer: () => void;
   onCreateRoom: (playerName: string) => Promise<{ ok: boolean; error?: string }>;
   onJoinRoom: (code: string, playerName: string) => Promise<{ ok: boolean; error?: string }>;
-  onSetMpConfig: (mode: GameMode, matchType: MatchType) => void;
+  onSetMpConfig: (mode: GameMode, matchType: MatchType, mapId: MapId) => void;
   onSetMpLoadout: (guns: [WeaponId, WeaponId]) => void;
   onStartMpMatch: () => void;
   onReturnMpToLobby: () => void;
   onLeaveMpRoom: () => void;
+  onSelectMap: (mapId: MapId) => void;
+  onSelectDifficulty: (diff: DifficultyLevel) => void;
   onSelectMode: (mode: GameMode) => void;
   onConfirmLoadout: (guns: [WeaponId, WeaponId]) => void;
   onOpenLoadoutFromPause: () => void;
@@ -550,7 +558,7 @@ function MultiplayerLobbyScreen({
   localPlayerId: string;
   notice: string | null;
   serverUrl: string;
-  onSetConfig: (mode: GameMode, matchType: MatchType) => void;
+  onSetConfig: (mode: GameMode, matchType: MatchType, mapId: MapId) => void;
   onSetLoadout: (guns: [WeaponId, WeaponId]) => void;
   onStartMatch: () => void;
   onLeaveRoom: () => void;
@@ -708,7 +716,7 @@ function MultiplayerLobbyScreen({
               <button
                 type="button"
                 disabled={!isHost}
-                onClick={() => onSetConfig(lobby.mode, 'coop')}
+                onClick={() => onSetConfig(lobby.mode, 'coop', lobby.mapId)}
                 className={`border p-3 text-left transition-colors ${
                   lobby.matchType === 'coop'
                     ? 'border-emerald-400 bg-emerald-950/45 text-white'
@@ -726,7 +734,7 @@ function MultiplayerLobbyScreen({
               <button
                 type="button"
                 disabled={!isHost}
-                onClick={() => onSetConfig(lobby.mode, 'deathmatch')}
+                onClick={() => onSetConfig(lobby.mode, 'deathmatch', lobby.mapId)}
                 className={`border p-3 text-left transition-colors ${
                   lobby.matchType === 'deathmatch'
                     ? 'border-rose-400 bg-rose-950/45 text-white'
@@ -751,7 +759,7 @@ function MultiplayerLobbyScreen({
               <button
                 type="button"
                 disabled={!isHost}
-                onClick={() => onSetConfig('gun_upgrade', lobby.matchType)}
+                onClick={() => onSetConfig('gun_upgrade', lobby.matchType, lobby.mapId)}
                 className={`border p-3 text-left transition-colors ${
                   lobby.mode === 'gun_upgrade'
                     ? 'border-amber-400 bg-amber-950/35 text-white'
@@ -769,7 +777,7 @@ function MultiplayerLobbyScreen({
               <button
                 type="button"
                 disabled={!isHost}
-                onClick={() => onSetConfig('free_loadout', lobby.matchType)}
+                onClick={() => onSetConfig('free_loadout', lobby.matchType, lobby.mapId)}
                 className={`border p-3 text-left transition-colors ${
                   lobby.mode === 'free_loadout'
                     ? 'border-sky-400 bg-sky-950/35 text-white'
@@ -783,6 +791,40 @@ function MultiplayerLobbyScreen({
                   Every player picks any 2 guns below and switches with 1 &amp; 2.
                 </div>
               </button>
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-2 flex items-center justify-between font-mono-hud text-xs font-bold tracking-widest uppercase">
+              <span className="text-slate-400">ARENA MAP</span>
+              <span className="text-amber-400">{MAP_SPECS[lobby.mapId].name}</span>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              {MAP_ORDER.map((mId) => {
+                const mSpec = MAP_SPECS[mId];
+                const selected = lobby.mapId === mId;
+                return (
+                  <button
+                    key={mId}
+                    type="button"
+                    disabled={!isHost}
+                    onClick={() => onSetConfig(lobby.mode, lobby.matchType, mId)}
+                    className={`border p-3 text-left transition-colors ${
+                      selected
+                        ? 'border-sky-400 bg-sky-950/40 text-white'
+                        : 'border-slate-800 bg-slate-900/70 text-slate-400'
+                    } ${isHost ? 'cursor-pointer hover:border-slate-500' : 'cursor-default'}`}
+                  >
+                    <div className="flex items-center justify-between font-mono-hud text-xs font-black tracking-wider uppercase">
+                      <span>{mSpec.name}</span>
+                      <span className={selected ? 'text-sky-300' : 'text-slate-500'}>
+                        {mSpec.tagline}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-300">{mSpec.description}</div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -872,6 +914,8 @@ export function Menus({
   onStartMpMatch,
   onReturnMpToLobby,
   onLeaveMpRoom,
+  onSelectMap,
+  onSelectDifficulty,
   onSelectMode,
   onConfirmLoadout,
   onOpenLoadoutFromPause,
@@ -965,7 +1009,7 @@ export function Menus({
         </div>
 
         <div className="font-mono-hud text-xs tracking-wider text-slate-300/90 uppercase">
-          WASD Move · Space Jump · Shift Sprint · LMB Fire · RMB Aim/Scope · R Reload · G Grenade · Tab Scoreboard
+          WASD Move · Space Jump · Shift Sprint · C/Ctrl Crouch · Q/E Peek · LMB Fire · RMB Aim · R Reload · G Grenade · Tab Scoreboard
         </div>
       </div>
     );
@@ -1003,15 +1047,15 @@ export function Menus({
 
   if (hud.phase === 'mode_select') {
     return (
-      <div className="fixed inset-0 flex flex-col justify-center bg-slate-950/72 p-6 sm:p-10">
+      <div className="fixed inset-0 flex flex-col justify-center overflow-y-auto bg-slate-950/74 p-6 sm:p-10">
         <div className="mx-auto w-full max-w-4xl">
-          <div className="mb-6 flex items-center justify-between">
+          <div className="mb-5 flex items-center justify-between">
             <div>
               <div className="font-mono-hud text-xs font-bold tracking-[0.24em] text-amber-400 uppercase">
                 SINGLE PLAYER // MISSION BRIEFING
               </div>
               <h2 className="mt-1 text-3xl font-black tracking-wider text-white uppercase">
-                CHOOSE COMBAT MODE
+                DIFFICULTY &amp; COMBAT MODE
               </h2>
             </div>
             <button
@@ -1021,6 +1065,105 @@ export function Menus({
             >
               BACK
             </button>
+          </div>
+
+          {/* Difficulty Selector (Easy / Normal / Hard) */}
+          <div className="mb-5 border border-slate-700/80 bg-slate-950/92 p-4">
+            <div className="mb-2.5 flex items-center justify-between font-mono-hud text-xs font-bold tracking-widest uppercase">
+              <span className="text-slate-400">SELECT DIFFICULTY</span>
+              <span className="text-amber-400">
+                ACTIVE: {DIFFICULTY_SPECS[hud.difficulty].label}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {DIFFICULTY_ORDER.map((diffId) => {
+                const spec = DIFFICULTY_SPECS[diffId];
+                const active = hud.difficulty === diffId;
+                const activeStyle =
+                  diffId === 'easy'
+                    ? 'border-emerald-400 bg-emerald-950/45 text-white'
+                    : diffId === 'hard'
+                      ? 'border-rose-400 bg-rose-950/45 text-white'
+                      : 'border-amber-400 bg-amber-950/35 text-white';
+                const tagColor =
+                  diffId === 'easy'
+                    ? 'text-emerald-400'
+                    : diffId === 'hard'
+                      ? 'text-rose-400'
+                      : 'text-amber-400';
+
+                return (
+                  <button
+                    key={diffId}
+                    type="button"
+                    onClick={() => onSelectDifficulty(diffId)}
+                    className={`cursor-pointer border p-3.5 text-left transition-colors ${
+                      active
+                        ? activeStyle
+                        : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono-hud text-sm font-black tracking-wider uppercase">
+                        {spec.label}
+                      </span>
+                      <span className={`font-mono-hud text-[10px] font-bold uppercase ${tagColor}`}>
+                        {spec.tagline}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-[11px] leading-snug text-slate-300">
+                      {spec.description}
+                    </p>
+                    <div className="mt-2.5 flex items-center justify-between border-t border-slate-800/90 pt-2 font-mono-hud text-[10px] text-slate-400">
+                      <span>ARMOR {spec.startArmor}</span>
+                      <span>SCORE {spec.scoreMult.toFixed(1)}X</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Arena Map Selector (Iron Foundry / Orbital Cargo) */}
+          <div className="mb-5 border border-slate-700/80 bg-slate-950/92 p-4">
+            <div className="mb-2.5 flex items-center justify-between font-mono-hud text-xs font-bold tracking-widest uppercase">
+              <span className="text-slate-400">SELECT ARENA MAP</span>
+              <span className="text-sky-400">ACTIVE: {MAP_SPECS[hud.mapId].name}</span>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {MAP_ORDER.map((mId) => {
+                const mSpec = MAP_SPECS[mId];
+                const active = hud.mapId === mId;
+                return (
+                  <button
+                    key={mId}
+                    type="button"
+                    onClick={() => onSelectMap(mId)}
+                    className={`cursor-pointer border p-3.5 text-left transition-colors ${
+                      active
+                        ? 'border-sky-400 bg-sky-950/40 text-white'
+                        : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono-hud text-sm font-black tracking-wider uppercase">
+                        {mSpec.name}
+                      </span>
+                      <span
+                        className={`font-mono-hud text-[10px] font-bold uppercase ${
+                          active ? 'text-sky-300' : 'text-slate-400'
+                        }`}
+                      >
+                        {mSpec.tagline}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-[11px] leading-snug text-slate-300">
+                      {mSpec.description}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
@@ -1122,9 +1265,9 @@ export function Menus({
           <div className="mb-1 font-mono-hud text-xs font-bold tracking-[0.22em] text-amber-400 uppercase">
             {hud.isMultiplayer
               ? `ROOM ${hud.roomCode ?? ''} // ${hud.matchType === 'deathmatch' ? 'DEATHMATCH' : 'CO-OP'}`
-              : hud.mode === 'gun_upgrade'
-                ? 'GUN UPGRADE // PAUSED'
-                : 'FREE LOADOUT // PAUSED'}
+              : `${DIFFICULTY_SPECS[hud.difficulty].label} // ${
+                  hud.mode === 'gun_upgrade' ? 'GUN UPGRADE' : 'FREE LOADOUT'
+                } // PAUSED`}
           </div>
           <h2 className="mb-5 text-2xl font-black tracking-wider text-white uppercase">
             {hud.matchType === 'deathmatch'
@@ -1282,7 +1425,8 @@ export function Menus({
     <div className="fixed inset-0 flex items-center justify-center bg-slate-950/82 p-4">
       <div className="w-full max-w-md border border-rose-500/60 bg-slate-950 p-7">
         <div className="mb-1 font-mono-hud text-xs font-bold tracking-[0.25em] text-rose-400 uppercase">
-          UNIT OFFLINE · {hud.mode === 'gun_upgrade' ? 'RESET TO PISTOL' : 'FREE LOADOUT'}
+          {DIFFICULTY_SPECS[hud.difficulty].label} · UNIT OFFLINE ·{' '}
+          {hud.mode === 'gun_upgrade' ? 'RESET TO PISTOL' : 'FREE LOADOUT'}
         </div>
         <h2 className="mb-5 text-3xl font-black tracking-wider text-white uppercase">
           MISSION FAILED

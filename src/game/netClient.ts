@@ -3,6 +3,7 @@ import { P2PRoomTransport } from './p2pRoom';
 import type {
   GameMode,
   LobbyRoomState,
+  MapId,
   MatchType,
   NetEnemyAttackEvent,
   NetGrenadeExplodeEvent,
@@ -382,11 +383,11 @@ export class MultiplayerClient {
     }
   }
 
-  public setRoomConfig(mode: GameMode, matchType: MatchType): void {
+  public setRoomConfig(mode: GameMode, matchType: MatchType, mapId: MapId): void {
     if (this.activeMode === 'p2p') {
-      this.p2p?.setRoomConfig(mode, matchType);
+      this.p2p?.setRoomConfig(mode, matchType, mapId);
     } else {
-      this.socket?.emit('room:config', { mode, matchType });
+      this.socket?.emit('room:config', { mode, matchType, mapId });
     }
   }
 
@@ -429,12 +430,14 @@ export class MultiplayerClient {
     yaw: number,
     pitch: number,
     reviveHeld: boolean,
-    force = false
+    force = false,
+    crouching = false,
+    lean = 0
   ): void {
     if (this.activeMode === 'p2p') {
-      this.p2p?.sendPose(x, y, z, yaw, pitch, reviveHeld, force);
+      this.p2p?.sendPose(x, y, z, yaw, pitch, reviveHeld, force, crouching, lean);
     } else {
-      this.socket?.emit('player:pose', { x, y, z, yaw, pitch, reviveHeld });
+      this.socket?.emit('player:pose', { x, y, z, yaw, pitch, reviveHeld, crouching, lean });
     }
   }
 

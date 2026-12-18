@@ -3,6 +3,7 @@ import { WEAPON_ORDER } from '../src/game/types.ts';
 import type {
   GameMode,
   LobbyRoomState,
+  MapId,
   MatchType,
   WeaponId,
 } from '../src/game/types.ts';
@@ -18,6 +19,7 @@ interface RoomRecord {
   status: 'lobby' | 'playing' | 'ended';
   mode: GameMode;
   matchType: MatchType;
+  mapId: MapId;
   sim: RoomSimulation;
 }
 
@@ -67,6 +69,7 @@ export class RoomManager {
       status: room.status,
       mode: room.mode,
       matchType: room.matchType,
+      mapId: room.mapId,
       players: Array.from(room.sim.players.values()).map((p) => ({
         id: p.id,
         name: p.name,
@@ -77,7 +80,12 @@ export class RoomManager {
     };
   }
 
-  private createSimulation(code: string, mode: GameMode, matchType: MatchType): RoomSimulation {
+  private createSimulation(
+    code: string,
+    mode: GameMode,
+    matchType: MatchType,
+    mapId: MapId
+  ): RoomSimulation {
     return new RoomSimulation(mode, matchType, {
       onState: (snapshot) => {
         this.io.to(code).emit('game:state', snapshot);
@@ -111,7 +119,7 @@ export class RoomManager {
         if (r) r.status = 'ended';
         this.io.to(code).emit('match:ended', payload);
       },
-    });
+    }, mapId);
   }
 
   public attachSocket(socket: Socket): void {
@@ -125,7 +133,7 @@ export class RoomManager {
         const code = this.generateCode();
         const name = sanitizeName(payload?.playerName, 1);
 
-        const sim = this.createSimulation(code, 'gun_upgrade', 'coop');
+        const sim = this.createSimulation(code, 'gun_upgrade', 'coop', 'foundry');
         const player: ServerPlayer = {
           id: socket.id,
           name,
@@ -136,6 +144,8 @@ export class RoomManager {
           z: 13.5,
           yaw: 0,
           pitch: 0,
+          crouching: false,
+          lean: 0,
           activeWeapon: 'pistol',
           loadout: ['rifle', 'shotgun'],
           weapons: {} as ServerPlayer['weapons'],
@@ -170,6 +180,7 @@ export class RoomManager {
           status: 'lobby',
           mode: 'gun_upgrade',
           matchType: 'coop',
+          mapId: 'foundry',
           sim,
         };
         this.rooms.set(code, room);
@@ -222,6 +233,8 @@ export class RoomManager {
           z: 13.5,
           yaw: 0,
           pitch: 0,
+          crouching: false,
+          lean: 0,
           activeWeapon: 'pistol',
           loadout: ['rifle', 'shotgun'],
           weapons: {} as ServerPlayer['weapons'],
@@ -267,21 +280,28 @@ export class RoomManager {
       }
     );
 
-    socket.on('room:config', (payload: { mode?: unknown; matchType?: unknown } | undefined) => {
-      const room = this.getRoomForSocket(socket.id);
-      if (!room || room.hostId !== socket.id || room.status === 'playing') return;
+    socket.on(
+      'room:config',
+      (payload: { mode?: unknown; matchType?: unknown; mapId?: unknown } | undefined) => {
+        const room = this.getRoomForSocket(socket.id);
+        if (!room || room.hostId !== socket.id || room.status === 'playing') return;
 
-      if (payload?.mode === 'gun_upgrade' || payload?.mode === 'free_loadout') {
-        room.mode = payload.mode;
-        room.sim.mode = payload.mode;
-      }
-      if (payload?.matchType === 'coop' || payload?.matchType === 'deathmatch') {
-        room.matchType = payload.matchType;
-        room.sim.matchType = payload.matchType;
-      }
+        if (payload?.mode === 'gun_upgrade' || payload?.mode === 'free_loadout') {
+          room.mode = payload.mode;
+          room.sim.mode = payload.mode;
+        }
+        if (payload?.matchType === 'coop' || payload?.matchType === 'deathmatch') {
+          room.matchType = payload.matchType;
+          room.sim.matchType = payload.matchType;
+        }
+        if (payload?.mapId === 'foundry' || payload?.mapId === 'cargo_depot') {
+          room.mapId = payload.mapId;
+          room.sim.mapId = payload.mapId;
+        }
 
-      this.io.to(room.code).emit('room:state', this.toLobbyState(room));
-    });
+        this.io.to(room.code).emit('room:state', this.toLobbyState(room));
+      }
+    );
 
     socket.on('room:loadout', (payload: { loadout?: unknown } | undefined) => {
       const room = this.getRoomForSocket(socket.id);
@@ -305,6 +325,7 @@ export class RoomManager {
       room.status = 'playing';
       room.sim.mode = room.mode;
       room.sim.matchType = room.matchType;
+      room.sim.mapId = room.mapId;
       room.sim.start();
       const lobby = this.toLobbyState(room);
       const snapshot = room.sim.getSnapshot();
@@ -327,7 +348,16 @@ export class RoomManager {
     // Gameplay events
     socket.on(
       'player:pose',
-      (payload: { x: number; y: number; z: number; yaw: number; pitch: number; reviveHeld: boolean }) => {
+      (payload: {
+        x: number;
+        y: number;
+        z: number;
+        yaw: number;
+        pitch: number;
+        reviveHeld: boolean;
+        crouching?: boolean;
+        lean?: number;
+      }) => {
         const room = this.getRoomForSocket(socket.id);
         if (!room || room.status !== 'playing') return;
         room.sim.handlePlayerPose(
@@ -337,7 +367,9 @@ export class RoomManager {
           payload.z,
           payload.yaw,
           payload.pitch,
-          payload.reviveHeld
+          payload.reviveHeld,
+          Boolean(payload.crouching),
+          typeof payload.lean === 'number' && Number.isFinite(payload.lean) ? payload.lean : 0
         );
       }
     );

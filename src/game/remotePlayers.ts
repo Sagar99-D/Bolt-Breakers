@@ -32,6 +32,10 @@ interface RemotePlayerRig {
   targetPos: THREE.Vector3;
   targetYaw: number;
   targetPitch: number;
+  targetCrouching: boolean;
+  targetLean: number;
+  crouchBlend: number;
+  leanBlend: number;
   walkPhase: number;
   flashTimer: number;
   activeWeapon: WeaponId;
@@ -219,6 +223,10 @@ export class RemotePlayerManager {
       targetPos: new THREE.Vector3(state.x, state.y, state.z),
       targetYaw: state.yaw,
       targetPitch: state.pitch,
+      targetCrouching: Boolean(state.crouching),
+      targetLean: state.lean ?? 0,
+      crouchBlend: state.crouching ? 1 : 0,
+      leanBlend: state.lean ?? 0,
       walkPhase: 0,
       flashTimer: 0,
       activeWeapon: state.activeWeapon,
@@ -240,6 +248,8 @@ export class RemotePlayerManager {
       rig.targetPos.set(p.x, p.y, p.z);
       rig.targetYaw = p.yaw + Math.PI;
       rig.targetPitch = p.pitch;
+      rig.targetCrouching = Boolean(p.crouching);
+      rig.targetLean = p.lean ?? 0;
 
       if (rig.activeWeapon !== p.activeWeapon) {
         rig.weaponMeshes[rig.activeWeapon].visible = false;
@@ -306,29 +316,45 @@ export class RemotePlayerManager {
         dt
       );
 
-      const targetBodyPitch = rig.state.downed ? -1.15 : 0;
-      const targetBodyY = rig.state.downed ? -0.35 : 0;
+      rig.crouchBlend = THREE.MathUtils.damp(
+        rig.crouchBlend,
+        rig.state.downed ? 0 : rig.targetCrouching ? 1 : 0,
+        14,
+        dt
+      );
+      rig.leanBlend = THREE.MathUtils.damp(
+        rig.leanBlend,
+        rig.state.downed ? 0 : rig.targetLean,
+        14,
+        dt
+      );
+
+      const targetBodyPitch = rig.state.downed ? -1.15 : rig.crouchBlend * 0.14;
+      const targetBodyY = rig.state.downed ? -0.35 : -rig.crouchBlend * 0.44;
       rig.bodyPivot.rotation.x = THREE.MathUtils.damp(
         rig.bodyPivot.rotation.x,
         targetBodyPitch,
         10,
         dt
       );
-      rig.bodyPivot.position.y = THREE.MathUtils.damp(rig.bodyPivot.position.y, targetBodyY, 10, dt);
+      rig.bodyPivot.rotation.z = -rig.leanBlend * 0.24;
+      rig.bodyPivot.position.y = THREE.MathUtils.damp(rig.bodyPivot.position.y, targetBodyY, 12, dt);
 
       const moveDist = Math.hypot(rig.group.position.x - prevX, rig.group.position.z - prevZ);
       if (moveDist > 0.004 && !rig.state.downed) {
-        rig.walkPhase += dt * 12;
-        const swing = Math.sin(rig.walkPhase) * 0.52;
-        rig.leftLeg.rotation.x = swing;
-        rig.rightLeg.rotation.x = -swing;
-        rig.leftKnee.rotation.x = Math.max(0, -swing * 0.85);
-        rig.rightKnee.rotation.x = Math.max(0, swing * 0.85);
+        rig.walkPhase += dt * (rig.crouchBlend > 0.5 ? 9 : 12);
+        const swing = Math.sin(rig.walkPhase) * (rig.crouchBlend > 0.5 ? 0.36 : 0.52);
+        rig.leftLeg.rotation.x = swing - rig.crouchBlend * 0.22;
+        rig.rightLeg.rotation.x = -swing - rig.crouchBlend * 0.22;
+        rig.leftKnee.rotation.x = Math.max(0, -swing * 0.85) + rig.crouchBlend * 0.48;
+        rig.rightKnee.rotation.x = Math.max(0, swing * 0.85) + rig.crouchBlend * 0.48;
       } else {
-        rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, 0, 10, dt);
-        rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, 0, 10, dt);
-        rig.leftKnee.rotation.x = THREE.MathUtils.damp(rig.leftKnee.rotation.x, 0, 10, dt);
-        rig.rightKnee.rotation.x = THREE.MathUtils.damp(rig.rightKnee.rotation.x, 0, 10, dt);
+        const idleHip = rig.state.downed ? 0 : -rig.crouchBlend * 0.36;
+        const idleKnee = rig.state.downed ? 0 : rig.crouchBlend * 0.68;
+        rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, idleHip, 10, dt);
+        rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, idleHip, 10, dt);
+        rig.leftKnee.rotation.x = THREE.MathUtils.damp(rig.leftKnee.rotation.x, idleKnee, 10, dt);
+        rig.rightKnee.rotation.x = THREE.MathUtils.damp(rig.rightKnee.rotation.x, idleKnee, 10, dt);
       }
 
       if (rig.flashTimer > 0) {

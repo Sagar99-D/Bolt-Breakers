@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import {
   DEATHMATCH_WIN_KILLS,
+  DIFFICULTY_SPECS,
   HudSnapshot,
+  MAP_SPECS,
   WEAPON_SPECS,
 } from '../game/types';
 
@@ -170,8 +172,9 @@ export function HUD({ hud }: HUDProps) {
         </div>
       ) : (
         hud.alive &&
-        !hud.downed && (
-          /* Dynamic Hip/ADS Crosshair */
+        !hud.downed &&
+        !hud.isAiming && (
+          /* Dynamic Hip Crosshair (hidden during ADS so aim stays on the 3D red dot) */
           <div className="absolute inset-0 flex items-center justify-center">
             <div className="relative flex items-center justify-center">
               <div className="h-1 w-1 rounded-full bg-white/90" />
@@ -336,13 +339,28 @@ export function HUD({ hud }: HUDProps) {
         </div>
       </div>
 
-      {/* Top-Right: Room Code, Mode Tag & Hints */}
+      {/* Top-Right: Room Code / Difficulty, Mode Tag & Hints */}
       <div className="absolute top-4 right-4 flex items-center gap-2">
-        {hud.isMultiplayer && hud.roomCode && (
+        {hud.isMultiplayer && hud.roomCode ? (
           <div className="border border-sky-500/60 bg-slate-950/85 px-3 py-1.5 font-mono-hud text-[11px] font-bold tracking-widest text-sky-300 uppercase">
             ROOM {hud.roomCode}
           </div>
+        ) : (
+          <div
+            className={`border bg-slate-950/85 px-3 py-1.5 font-mono-hud text-[11px] font-bold tracking-widest uppercase ${
+              hud.difficulty === 'easy'
+                ? 'border-emerald-500/70 text-emerald-300'
+                : hud.difficulty === 'hard'
+                  ? 'border-rose-500/70 text-rose-300'
+                  : 'border-amber-500/60 text-amber-300'
+            }`}
+          >
+            {DIFFICULTY_SPECS[hud.difficulty].label}
+          </div>
         )}
+        <div className="bg-slate-950/80 px-3 py-1.5 font-mono-hud text-[11px] font-bold tracking-wider text-slate-300 uppercase">
+          {MAP_SPECS[hud.mapId].name}
+        </div>
         <div className="bg-slate-950/80 px-3 py-1.5 font-mono-hud text-[11px] font-bold tracking-wider text-amber-300 uppercase">
           {hud.mode === 'gun_upgrade' ? 'GUN UPGRADE' : 'FREE LOADOUT'}
         </div>
@@ -395,6 +413,8 @@ export function HUD({ hud }: HUDProps) {
                 </h3>
               </div>
               <div className="font-mono-hud text-xs font-bold text-slate-400 uppercase">
+                {MAP_SPECS[hud.mapId].name} ·{' '}
+                {!hud.isMultiplayer && `${DIFFICULTY_SPECS[hud.difficulty].label} · `}
                 {hud.mode === 'gun_upgrade' ? 'GUN UPGRADE' : 'FREE LOADOUT'}
               </div>
             </div>
@@ -471,25 +491,48 @@ export function HUD({ hud }: HUDProps) {
         </div>
       )}
 
-      {/* Bottom-Left: Armor & Health */}
-      <div className="absolute bottom-4 left-4 w-64 bg-slate-950/82 p-3">
-        <div className="mb-2">
-          <div className="mb-1 flex items-center justify-between text-[11px] font-bold tracking-wider">
-            <span className="text-sky-400">ARMOR</span>
-            <span className="font-mono-hud text-sky-300">{hud.armor}</span>
-          </div>
-          <div className="h-2 w-full overflow-hidden bg-slate-800">
-            <div className="h-full bg-sky-400" style={{ width: `${armorPct}%` }} />
-          </div>
+      {/* Bottom-Left: Stance/Peek + Armor & Health */}
+      <div className="absolute bottom-4 left-4 flex w-64 flex-col gap-1.5">
+        <div className="flex items-center justify-between gap-2 bg-slate-950/82 px-3 py-1.5 font-mono-hud text-[10px] font-bold tracking-wider uppercase">
+          <span
+            className={
+              hud.crouching
+                ? 'text-amber-300'
+                : 'text-slate-400'
+            }
+          >
+            [C/CTRL] {hud.crouching ? 'CROUCHED' : 'STAND'}
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span className={hud.lean < -0.15 ? 'text-sky-300' : 'text-slate-500'}>
+              &lt; [Q]
+            </span>
+            <span className="text-slate-600">PEEK</span>
+            <span className={hud.lean > 0.15 ? 'text-sky-300' : 'text-slate-500'}>
+              [E] &gt;
+            </span>
+          </span>
         </div>
 
-        <div>
-          <div className="mb-1 flex items-center justify-between text-[11px] font-bold tracking-wider">
-            <span className="text-slate-300">HEALTH</span>
-            <span className="font-mono-hud text-base font-bold text-white">{hud.health}</span>
+        <div className="bg-slate-950/82 p-3">
+          <div className="mb-2">
+            <div className="mb-1 flex items-center justify-between text-[11px] font-bold tracking-wider">
+              <span className="text-sky-400">ARMOR</span>
+              <span className="font-mono-hud text-sky-300">{hud.armor}</span>
+            </div>
+            <div className="h-2 w-full overflow-hidden bg-slate-800">
+              <div className="h-full bg-sky-400" style={{ width: `${armorPct}%` }} />
+            </div>
           </div>
-          <div className="h-2.5 w-full overflow-hidden bg-slate-800">
-            <div className={`h-full ${healthColor}`} style={{ width: `${healthPct}%` }} />
+
+          <div>
+            <div className="mb-1 flex items-center justify-between text-[11px] font-bold tracking-wider">
+              <span className="text-slate-300">HEALTH</span>
+              <span className="font-mono-hud text-base font-bold text-white">{hud.health}</span>
+            </div>
+            <div className="h-2.5 w-full overflow-hidden bg-slate-800">
+              <div className={`h-full ${healthColor}`} style={{ width: `${healthPct}%` }} />
+            </div>
           </div>
         </div>
       </div>

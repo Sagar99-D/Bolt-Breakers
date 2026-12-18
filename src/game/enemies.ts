@@ -7,6 +7,13 @@ import { ENEMY_SPECS, EnemySpec, EnemyType, NetEnemyState } from './types';
 const _toPlayer = new THREE.Vector3();
 const _steer = new THREE.Vector3();
 
+export interface EnemyDifficultyMults {
+  hpMult: number;
+  speedMult: number;
+  damageMult: number;
+  fireRateMult: number;
+}
+
 export interface EnemyInstance {
   id: number;
   type: EnemyType;
@@ -24,6 +31,9 @@ export interface EnemyInstance {
   visorMat: THREE.MeshStandardMaterial;
   hp: number;
   maxHp: number;
+  speed: number;
+  damage: number;
+  attackInterval: number;
   velocity: THREE.Vector3;
   walkPhase: number;
   attackCooldown: number;
@@ -117,7 +127,13 @@ export class EnemyManager {
     return g;
   };
 
-  public spawn(type: EnemyType, pos: THREE.Vector3, waveScale: number, forcedId?: number): EnemyInstance {
+  public spawn(
+    type: EnemyType,
+    pos: THREE.Vector3,
+    waveScale: number,
+    forcedId?: number,
+    diffMults?: EnemyDifficultyMults
+  ): EnemyInstance {
     const spec = ENEMY_SPECS[type];
     const id = forcedId ?? this.nextId++;
     const group = new THREE.Group();
@@ -194,7 +210,12 @@ export class EnemyManager {
     this.scene.add(group);
 
     const headMesh = (parts.headGroup.children[0] as THREE.Mesh) || hitMeshes[hitMeshes.length - 1];
-    const maxHp = Math.round(spec.maxHp * waveScale);
+    const hpMult = diffMults?.hpMult ?? 1;
+    const speedMult = diffMults?.speedMult ?? 1;
+    const damageMult = diffMults?.damageMult ?? 1;
+    const fireRateMult = diffMults?.fireRateMult ?? 1;
+    const maxHp = Math.round(spec.maxHp * waveScale * hpMult);
+    const attackInterval = spec.attackRate / Math.max(0.4, fireRateMult);
     const enemy: EnemyInstance = {
       id,
       type,
@@ -212,6 +233,9 @@ export class EnemyManager {
       visorMat,
       hp: maxHp,
       maxHp,
+      speed: spec.speed * speedMult,
+      damage: Math.max(1, Math.round(spec.damage * damageMult)),
+      attackInterval,
       velocity: new THREE.Vector3(),
       walkPhase: Math.random() * Math.PI * 2,
       attackCooldown: 0.7 + Math.random() * 0.8,
@@ -265,7 +289,8 @@ export class EnemyManager {
     playerPos: THREE.Vector3,
     arena: ArenaData,
     hasLineOfSight: (from: THREE.Vector3, to: THREE.Vector3) => boolean,
-    onEnemyAttack: (enemy: EnemyInstance, origin: THREE.Vector3) => void
+    onEnemyAttack: (enemy: EnemyInstance, origin: THREE.Vector3) => void,
+    playerEyeOffset = 1.35
   ): void {
     for (const e of this.enemies) {
       if (e.hitFlashTimer > 0) {
@@ -300,13 +325,13 @@ export class EnemyManager {
       );
       const playerAimTarget = new THREE.Vector3(
         playerPos.x,
-        playerPos.y + 1.35,
+        playerPos.y + playerEyeOffset,
         playerPos.z
       );
       const canSee = dist < e.spec.attackRange + 6 && hasLineOfSight(eyeOrigin, playerAimTarget);
 
       _steer.set(0, 0, 0);
-      let moveSpeed = e.spec.speed;
+      let moveSpeed = e.speed;
 
       if (!e.spec.ranged) {
         if (dist > 1.7) {
@@ -421,7 +446,7 @@ export class EnemyManager {
         e.visorMat.emissiveIntensity = 4.2;
         if (e.windupTimer <= 0) {
           e.visorMat.emissiveIntensity = 1.9;
-          e.attackCooldown = e.spec.attackRate + Math.random() * 0.35;
+          e.attackCooldown = e.attackInterval + Math.random() * 0.35;
           onEnemyAttack(e, eyeOrigin);
         }
       } else if (e.attackCooldown <= 0 && dist <= e.spec.attackRange && (canSee || !e.spec.ranged)) {

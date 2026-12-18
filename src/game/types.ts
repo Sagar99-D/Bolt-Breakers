@@ -10,6 +10,92 @@ export type GamePhase =
 
 export type GameMode = 'gun_upgrade' | 'free_loadout';
 export type MatchType = 'coop' | 'deathmatch';
+export type DifficultyLevel = 'easy' | 'normal' | 'hard';
+export type MapId = 'foundry' | 'cargo_depot';
+
+export interface MapSpec {
+  id: MapId;
+  name: string;
+  tagline: string;
+  description: string;
+}
+
+export const MAP_ORDER: MapId[] = ['foundry', 'cargo_depot'];
+
+export const MAP_SPECS: Record<MapId, MapSpec> = {
+  foundry: {
+    id: 'foundry',
+    name: 'IRON FOUNDRY',
+    tagline: 'TWILIGHT COURTYARD',
+    description:
+      'Industrial steelworks arena with a raised central command deck, corner floodlights, and flanking sniper balconies.',
+  },
+  cargo_depot: {
+    id: 'cargo_depot',
+    name: 'ORBITAL CARGO',
+    tagline: 'HARBOR FREIGHT YARD',
+    description:
+      'Split-level shipping depot featuring a walkable overhead skybridge, underpass tunnel, and staggered container lanes.',
+  },
+};
+
+export interface DifficultySpec {
+  id: DifficultyLevel;
+  label: string;
+  tagline: string;
+  description: string;
+  enemyHpMult: number;
+  enemyDamageMult: number;
+  enemySpeedMult: number;
+  enemyFireRateMult: number;
+  waveCountDelta: number;
+  startArmor: number;
+  scoreMult: number;
+}
+
+export const DIFFICULTY_ORDER: DifficultyLevel[] = ['easy', 'normal', 'hard'];
+
+export const DIFFICULTY_SPECS: Record<DifficultyLevel, DifficultySpec> = {
+  easy: {
+    id: 'easy',
+    label: 'EASY',
+    tagline: 'RECON PATROL',
+    description: 'Lighter bot armor, slower movement, and reduced incoming damage.',
+    enemyHpMult: 0.72,
+    enemyDamageMult: 0.65,
+    enemySpeedMult: 0.85,
+    enemyFireRateMult: 0.8,
+    waveCountDelta: -2,
+    startArmor: 75,
+    scoreMult: 0.8,
+  },
+  normal: {
+    id: 'normal',
+    label: 'NORMAL',
+    tagline: 'STANDARD OPS',
+    description: 'Balanced tactical combat with standard robot speed and firepower.',
+    enemyHpMult: 1.0,
+    enemyDamageMult: 1.0,
+    enemySpeedMult: 1.0,
+    enemyFireRateMult: 1.0,
+    waveCountDelta: 0,
+    startArmor: 50,
+    scoreMult: 1.0,
+  },
+  hard: {
+    id: 'hard',
+    label: 'HARD',
+    tagline: 'OMEGA ASSAULT',
+    description: 'Faster, heavily armored bots with relentless fire (+50% score bonus).',
+    enemyHpMult: 1.38,
+    enemyDamageMult: 1.45,
+    enemySpeedMult: 1.18,
+    enemyFireRateMult: 1.28,
+    waveCountDelta: 3,
+    startArmor: 25,
+    scoreMult: 1.5,
+  },
+};
 
 export type WeaponId = 'pistol' | 'shotgun' | 'rifle' | 'lmg' | 'sniper';
 
@@ -326,6 +412,7 @@ export interface LobbyRoomState {
   status: 'lobby' | 'playing' | 'ended';
   mode: GameMode;
   matchType: MatchType;
+  mapId: MapId;
   players: LobbyPlayerInfo[];
 }
 
@@ -360,6 +447,8 @@ export interface NetPlayerState {
   reloadProgress: number;
   grenades: number;
   maxGrenades: number;
+  crouching: boolean;
+  lean: number;
 }
 
 export interface NetEnemyState {
@@ -407,6 +496,7 @@ export interface NetStateSnapshot {
   tick: number;
   mode: GameMode;
   matchType: MatchType;
+  mapId: MapId;
   wave: number;
   enemiesRemaining: number;
   players: NetPlayerState[];
@@ -447,6 +537,7 @@ export interface NetMatchEndPayload {
   winnerId: string | null;
   matchType: MatchType;
   mode: GameMode;
+  mapId: MapId;
   wave: number;
   scoreboard: NetPlayerState[];
 }
@@ -457,6 +548,8 @@ export interface HudSnapshot {
   roomCode: string | null;
   matchType: MatchType;
   mode: GameMode;
+  mapId: MapId;
+  difficulty: DifficultyLevel;
   loadout: [WeaponId, WeaponId];
   canResumeMatch: boolean;
   health: number;
@@ -496,4 +589,6 @@ export interface HudSnapshot {
   grenades: number;
   maxGrenades: number;
   grenadeCooldown: number;
+  crouching: boolean;
+  lean: number;
 }

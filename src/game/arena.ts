@@ -1,5 +1,7 @@
 import * as THREE from 'three';
+import { getMapLayout } from './arenaLayout';
 import { ProceduralTextureSet } from './textures';
+import type { MapId } from './types';
 
 export interface SolidBox {
   minX: number;
@@ -22,6 +24,7 @@ export interface SolidRamp {
 }
 
 export interface ArenaData {
+  mapId: MapId;
   group: THREE.Group;
   boxes: SolidBox[];
   ramps: SolidRamp[];
@@ -31,7 +34,8 @@ export interface ArenaData {
   dispose: () => void;
 }
 
-export function buildArena(textures: ProceduralTextureSet): ArenaData {
+export function buildArena(textures: ProceduralTextureSet, mapId: MapId = 'foundry'): ArenaData {
+  const layout = getMapLayout(mapId);
   const group = new THREE.Group();
   const boxes: SolidBox[] = [];
   const ramps: SolidRamp[] = [];
@@ -48,11 +52,12 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     return m;
   };
 
-  const HALF = 34; // 68m x 68m playable arena
+  const HALF = layout.halfSize;
 
-  // Materials
+  // Shared materials
   const floorMat = trackMat(
     new THREE.MeshStandardMaterial({
+      color: mapId === 'cargo_depot' ? 0xdbeafe : 0xffffff,
       map: textures.floorColor,
       roughnessMap: textures.floorRoughness,
       bumpMap: textures.floorBump,
@@ -63,6 +68,7 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
   );
   const wallMat = trackMat(
     new THREE.MeshStandardMaterial({
+      color: mapId === 'cargo_depot' ? 0xbcd0e0 : 0xffffff,
       map: textures.wallColor,
       bumpMap: textures.wallBump,
       bumpScale: 0.045,
@@ -72,7 +78,7 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
   );
   const steelMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x3b4454,
+      color: mapId === 'cargo_depot' ? 0x38495c : 0x3b4454,
       roughness: 0.38,
       metalness: 0.78,
     })
@@ -128,8 +134,8 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
   );
   const floodPanelEmissive = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xfff3d6,
-      emissive: 0xffd28a,
+      color: mapId === 'cargo_depot' ? 0xdbeafe : 0xfff3d6,
+      emissive: mapId === 'cargo_depot' ? 0x7dd3fc : 0xffd28a,
       emissiveIntensity: 2.6,
       roughness: 0.2,
     })
@@ -143,7 +149,7 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     })
   );
 
-  // Procedural Tactical Twilight Sky Dome (visual atmosphere only, excluded from raycast/collision)
+  // Procedural Tactical Sky Dome (distinct palette per map)
   const skyGeo = trackGeo(new THREE.SphereGeometry(148, 32, 18));
   const skyMat = trackMat(
     new THREE.ShaderMaterial({
@@ -158,7 +164,28 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
           gl_Position = projectionMatrix * viewMatrix * wp;
         }
       `,
-      fragmentShader: `
+      fragmentShader:
+        mapId === 'cargo_depot'
+          ? `
+        varying vec3 vWorldDir;
+        void main() {
+          float h = clamp(vWorldDir.y, -0.2, 1.0);
+          vec3 zenith = vec3(0.02, 0.07, 0.14);
+          vec3 midSky = vec3(0.06, 0.16, 0.24);
+          vec3 horizon = vec3(0.16, 0.28, 0.32);
+          vec3 ground = vec3(0.04, 0.08, 0.11);
+          vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.28, h));
+          col = mix(col, zenith, smoothstep(0.24, 0.85, h));
+          if (h < 0.0) {
+            col = mix(horizon, ground, smoothstep(0.0, -0.18, h));
+          }
+          vec3 sunDir = normalize(vec3(-0.48, 0.24, 0.48));
+          float sunGlow = pow(max(dot(normalize(vWorldDir), sunDir), 0.0), 9.0);
+          col += vec3(0.25, 0.42, 0.48) * sunGlow;
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+          : `
         varying vec3 vWorldDir;
         void main() {
           float h = clamp(vWorldDir.y, -0.2, 1.0);
@@ -171,7 +198,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
           if (h < 0.0) {
             col = mix(horizon, ground, smoothstep(0.0, -0.18, h));
           }
-          // Subtle warm sunset glow toward key light direction
           vec3 sunDir = normalize(vec3(0.55, 0.22, 0.44));
           float sunGlow = pow(max(dot(normalize(vWorldDir), sunDir), 0.0), 10.0);
           col += vec3(0.45, 0.26, 0.12) * sunGlow;
@@ -180,17 +206,15 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
       `,
     })
   );
-  const skyDome = new THREE.Mesh(skyGeo, skyMat);
-  group.add(skyDome);
+  group.add(new THREE.Mesh(skyGeo, skyMat));
 
-  // Ground plane (extended beyond perimeter for skyline continuity)
+  // Ground plane
   const floorMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(160, 160)), floorMat);
   floorMesh.rotation.x = -Math.PI / 2;
   floorMesh.receiveShadow = true;
   group.add(floorMesh);
   raycastMeshes.push(floorMesh);
 
-  // Helper to add a solid AABB mesh + collision box
   const addSolidBox = (
     cx: number,
     cy: number,
@@ -218,7 +242,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     return mesh;
   };
 
-  // Composite Multi-part Crate (bottom-center aligned on floor or platform)
   const addCompositeCrate = (cx: number, baseY: number, cz: number, size = 2.0) => {
     const crateGroup = new THREE.Group();
     crateGroup.position.set(cx, baseY, cz);
@@ -230,7 +253,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     crateGroup.add(body);
     raycastMeshes.push(body);
 
-    // Top trim collar (varied metalness/roughness)
     const collar = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(size + 0.08, 0.14, size + 0.08)),
       darkMetalMat
@@ -239,7 +261,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     collar.castShadow = true;
     crateGroup.add(collar);
 
-    // Hazard base band
     const band = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(size + 0.04, 0.18, size + 0.04)),
       hazardMat
@@ -258,7 +279,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     });
   };
 
-  // Composite Tactical Cover Barrier (bottom-center grounded)
   const addCoverBarrier = (cx: number, baseY: number, cz: number, w: number, d: number, h = 1.35) => {
     const barrierGroup = new THREE.Group();
     barrierGroup.position.set(cx, baseY, cz);
@@ -286,7 +306,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     topRail.position.y = h - 0.06;
     barrierGroup.add(topRail);
 
-    // Subtle accent light strip
     const strip = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(w * 0.6, 0.06, d * 0.76)),
       cyanEmissive
@@ -305,7 +324,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     });
   };
 
-  // Walkable Solid Ramp Builder (extruded right-triangle wedge + side rails)
   const addRamp = (
     cx: number,
     baseY: number,
@@ -315,7 +333,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     height: number,
     climbDir: '+z' | '-z' | '+x' | '-x'
   ) => {
-    // Shape in XY: x from -length/2 to +length/2, y from 0 to height (climbing +X)
     const shape = new THREE.Shape();
     shape.moveTo(-length / 2, 0);
     shape.lineTo(length / 2, 0);
@@ -328,7 +345,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
         bevelEnabled: false,
       })
     );
-    // Center along Z extrusion
     geo.translate(0, 0, -width / 2);
 
     const rampMesh = new THREE.Mesh(geo, rampMat);
@@ -336,7 +352,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     rampMesh.castShadow = true;
     rampMesh.receiveShadow = true;
 
-    // Rotate so local +X points in climbDir
     if (climbDir === '+x') rampMesh.rotation.y = 0;
     else if (climbDir === '-x') rampMesh.rotation.y = Math.PI;
     else if (climbDir === '-z') rampMesh.rotation.y = Math.PI / 2;
@@ -360,7 +375,7 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     });
   };
 
-  // 1. Arena Perimeter Reinforced Walls (North, South, East, West)
+  // Shared outer perimeter walls & corner floodlight towers
   const wallH = 7.5;
   const wallT = 2.0;
   addSolidBox(0, wallH / 2, -HALF - wallT / 2, HALF * 2 + wallT * 2, wallH, wallT, wallMat, false);
@@ -368,7 +383,6 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
   addSolidBox(-HALF - wallT / 2, wallH / 2, 0, wallT, wallH, HALF * 2, wallMat, false);
   addSolidBox(HALF + wallT / 2, wallH / 2, 0, wallT, wallH, HALF * 2, wallMat, false);
 
-  // Corner Industrial Pylons + Beacons (visual landmarks)
   const cornerCoords = [
     [-HALF + 1.5, -HALF + 1.5],
     [HALF - 1.5, -HALF + 1.5],
@@ -377,11 +391,13 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
   ];
   for (const [px, pz] of cornerCoords) {
     addSolidBox(px, 4.5, pz, 3.0, 9.0, 3.0, darkMetalMat, true);
-    const beacon = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.2, 0.4, 2.2)), beaconEmissive);
+    const beacon = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.2, 0.4, 2.2)),
+      mapId === 'cargo_depot' ? cyanEmissive : beaconEmissive
+    );
     beacon.position.set(px, 9.2, pz);
     group.add(beacon);
 
-    // Overhead stadium floodlight gantry angled inward toward center arena
     const mast = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.18, 0.24, 2.4, 8)), steelMat);
     mast.position.set(px, 10.4, pz);
     group.add(mast);
@@ -396,126 +412,278 @@ export function buildArena(textures: ProceduralTextureSet): ArenaData {
     group.add(floodRig);
   }
 
-  // 2. Central Elevated Command Platform + Twin Ramps
-  const centerH = 2.4;
-  addSolidBox(0, centerH / 2, 0, 10.0, centerH, 10.0, steelMat, true);
-  // Decorative top deck trim
-  const centerTrim = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(10.3, 0.16, 10.3)), hazardMat);
-  centerTrim.position.set(0, centerH - 0.08, 0);
-  group.add(centerTrim);
+  if (mapId === 'cargo_depot') {
+    // Shipping container painted materials
+    const containerOrange = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xb45309,
+        bumpMap: textures.wallBump,
+        bumpScale: 0.035,
+        roughness: 0.56,
+        metalness: 0.35,
+      })
+    );
+    const containerTeal = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x0f766e,
+        bumpMap: textures.wallBump,
+        bumpScale: 0.035,
+        roughness: 0.54,
+        metalness: 0.36,
+      })
+    );
+    const containerBlue = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x1d4ed8,
+        bumpMap: textures.wallBump,
+        bumpScale: 0.035,
+        roughness: 0.56,
+        metalness: 0.34,
+      })
+    );
 
-  // Two opposing ramps climbing onto the central platform (+X on left, -X on right)
-  addRamp(-8.5, 0, 0, 4.2, 7.0, centerH, '+x');
-  addRamp(8.5, 0, 0, 4.2, 7.0, centerH, '-x');
-  // Cover crates on top of center platform
-  addCompositeCrate(-2.8, centerH, -2.8, 1.4);
-  addCompositeCrate(2.8, centerH, 2.8, 1.4);
+    const addShippingContainer = (
+      cx: number,
+      cy: number,
+      cz: number,
+      w: number,
+      h: number,
+      d: number,
+      mat: THREE.Material
+    ) => {
+      addSolidBox(cx, cy, cz, w, h, d, mat, true);
+      // Top & bottom dark steel structural corner frame rails
+      const topFrame = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(w + 0.08, 0.16, d + 0.08)),
+        darkMetalMat
+      );
+      topFrame.position.set(cx, cy + h / 2 - 0.08, cz);
+      const botFrame = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(w + 0.08, 0.16, d + 0.08)),
+        darkMetalMat
+      );
+      botFrame.position.set(cx, cy - h / 2 + 0.08, cz);
+      group.add(topFrame, botFrame);
 
-  // 3. North & South Elevated Sniper/Flank Decks + Ramps
-  const flankH = 3.0;
-  addSolidBox(0, flankH / 2, -23, 14.0, flankH, 6.5, steelMat, true);
-  addRamp(-10.5, 0, -23, 3.6, 7.0, flankH, '+x');
-  addRamp(10.5, 0, -23, 3.6, 7.0, flankH, '-x');
-  addCoverBarrier(0, flankH, -20.4, 5.2, 0.65, 1.15);
+      // Vertical corrugation ribs along longer side
+      const longAlongX = w >= d;
+      const ribCount = 5;
+      const span = longAlongX ? w : d;
+      for (let i = -2; i <= 2; i++) {
+        const offset = (i / (ribCount - 1)) * (span * 0.72);
+        const rib = new THREE.Mesh(
+          trackGeo(
+            new THREE.BoxGeometry(
+              longAlongX ? 0.14 : w + 0.06,
+              h - 0.34,
+              longAlongX ? d + 0.06 : 0.14
+            )
+          ),
+          darkMetalMat
+        );
+        rib.position.set(longAlongX ? cx + offset : cx, cy, longAlongX ? cz : cz + offset);
+        group.add(rib);
+      }
+    };
 
-  addSolidBox(0, flankH / 2, 23, 14.0, flankH, 6.5, steelMat, true);
-  addRamp(-10.5, 0, 23, 3.6, 7.0, flankH, '+x');
-  addRamp(10.5, 0, 23, 3.6, 7.0, flankH, '-x');
-  addCoverBarrier(0, flankH, 20.4, 5.2, 0.65, 1.15);
+    // 1. Central Overhead Skybridge + Tunnel Underpass
+    addSolidBox(0, 3.0, 0, 20.0, 0.4, 7.0, steelMat, true);
+    const bridgeTrim = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(20.2, 0.14, 7.2)), hazardMat);
+    bridgeTrim.position.set(0, 3.12, 0);
+    group.add(bridgeTrim);
 
-  // 4. Mid-field Cover Barriers, Pillars & Crate Stacks
-  // West & East Tactical Cover Lanes
-  addCoverBarrier(-18, 0, -7, 1.1, 4.8, 1.45);
-  addCoverBarrier(-18, 0, 7, 1.1, 4.8, 1.45);
-  addCoverBarrier(18, 0, -7, 1.1, 4.8, 1.45);
-  addCoverBarrier(18, 0, 7, 1.1, 4.8, 1.45);
+    // Underside underpass LED strip lights
+    const underLight = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(14.0, 0.08, 0.45)),
+      cyanEmissive
+    );
+    underLight.position.set(0, 2.76, 0);
+    group.add(underLight);
 
-  // Inner courtyard cover
-  addCoverBarrier(-7.5, 0, -11.5, 4.2, 1.0, 1.35);
-  addCoverBarrier(7.5, 0, 11.5, 4.2, 1.0, 1.35);
-  addCoverBarrier(7.5, 0, -11.5, 4.2, 1.0, 1.35);
-  addCoverBarrier(-7.5, 0, 11.5, 4.2, 1.0, 1.35);
+    // Four steel support pillars
+    for (const [bx, bz] of [
+      [-9.4, -2.9],
+      [-9.4, 2.9],
+      [9.4, -2.9],
+      [9.4, 2.9],
+    ]) {
+      addSolidBox(bx, 1.4, bz, 1.2, 2.8, 1.2, darkMetalMat, true);
+    }
 
-  // Crate clusters (some climbable/jumpable!)
-  addCompositeCrate(-24, 0, -17, 2.2);
-  addCompositeCrate(-21.6, 0, -17.4, 1.6);
-  addCompositeCrate(-24, 2.2, -17, 1.4); // stacked crate
+    // Bridge climb ramps (West +X, East -X)
+    addRamp(-13.5, 0, 0, 4.6, 7.0, 3.2, '+x');
+    addRamp(13.5, 0, 0, 4.6, 7.0, 3.2, '-x');
+    // Cover barriers atop bridge
+    addCoverBarrier(-3.8, 3.2, 2.75, 3.4, 0.7, 1.15);
+    addCoverBarrier(3.8, 3.2, -2.75, 3.4, 0.7, 1.15);
 
-  addCompositeCrate(24, 0, 17, 2.2);
-  addCompositeCrate(21.6, 0, 17.4, 1.6);
-  addCompositeCrate(24, 2.2, 17, 1.4);
+    // 2. North & South Loading Docks + Ramps
+    addSolidBox(0, 1.1, -25, 16.0, 2.2, 6.0, concreteMat, true);
+    addRamp(-11.5, 0, -25, 4.0, 7.0, 2.2, '+x');
+    addRamp(11.5, 0, -25, 4.0, 7.0, 2.2, '-x');
+    addCoverBarrier(0, 2.2, -22.5, 6.0, 0.75, 1.2);
 
-  addCompositeCrate(-24, 0, 17, 2.0);
-  addCompositeCrate(24, 0, -17, 2.0);
+    addSolidBox(0, 1.1, 25, 16.0, 2.2, 6.0, concreteMat, true);
+    addRamp(-11.5, 0, 25, 4.0, 7.0, 2.2, '+x');
+    addRamp(11.5, 0, 25, 4.0, 7.0, 2.2, '-x');
+    addCoverBarrier(0, 2.2, 22.5, 6.0, 0.75, 1.2);
 
-  // Four structural pillars
-  const pillarPositions = [
-    [-14, -14],
-    [14, -14],
-    [-14, 14],
-    [14, 14],
-  ];
-  for (const [px, pz] of pillarPositions) {
-    addSolidBox(px, 3.2, pz, 2.4, 6.4, 2.4, darkMetalMat, true);
-    const band = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.55, 0.28, 2.55)), hazardMat);
-    band.position.set(px, 1.4, pz);
-    group.add(band);
+    // 3. Quadrant Shipping Containers
+    addShippingContainer(-16, 1.4, -14, 7.6, 2.8, 3.0, containerOrange);
+    addShippingContainer(-24, 1.4, -20, 3.0, 2.8, 7.2, containerTeal);
+    addShippingContainer(-24, 4.2, -20, 3.0, 2.8, 5.2, containerBlue);
+
+    addShippingContainer(16, 1.4, -14, 7.6, 2.8, 3.0, containerBlue);
+    addShippingContainer(24, 1.4, -20, 3.0, 2.8, 7.2, containerOrange);
+
+    addShippingContainer(-16, 1.4, 14, 7.6, 2.8, 3.0, containerTeal);
+    addShippingContainer(-24, 1.4, 20, 3.0, 2.8, 7.2, containerBlue);
+
+    addShippingContainer(16, 1.4, 14, 7.6, 2.8, 3.0, containerOrange);
+    addShippingContainer(24, 1.4, 20, 3.0, 2.8, 7.2, containerTeal);
+    addShippingContainer(24, 4.2, 20, 3.0, 2.8, 5.2, containerOrange);
+
+    // 4. Midfield Jersey Barriers & Freight Crates
+    addCoverBarrier(-5.5, 0, -10.5, 3.8, 0.9, 1.3);
+    addCoverBarrier(5.5, 0, -10.5, 3.8, 0.9, 1.3);
+    addCoverBarrier(-5.5, 0, 10.5, 3.8, 0.9, 1.3);
+    addCoverBarrier(5.5, 0, 10.5, 3.8, 0.9, 1.3);
+
+    addCompositeCrate(-24, 0, 0, 2.2);
+    addCompositeCrate(24, 0, 0, 2.2);
+    addCompositeCrate(-12, 0, -7.5, 1.7);
+    addCompositeCrate(12, 0, -7.5, 1.7);
+    addCompositeCrate(-12, 0, 7.5, 1.7);
+    addCompositeCrate(12, 0, 7.5, 1.7);
+
+    // 5. Harbor Gantry Crane Silhouettes outside walls
+    const craneMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x1b2b38, roughness: 0.75, metalness: 0.45 })
+    );
+    for (let i = 0; i < 6; i++) {
+      const ang = (i / 6) * Math.PI * 2 + 0.3;
+      const dist = 56;
+      const gx = Math.cos(ang) * dist;
+      const gz = Math.sin(ang) * dist;
+      const gantry = new THREE.Group();
+      gantry.position.set(gx, 0, gz);
+      gantry.rotation.y = ang + Math.PI / 2;
+
+      const legL = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.6, 26, 1.6)), craneMat);
+      legL.position.set(-5, 13, 0);
+      const legR = legL.clone();
+      legR.position.x = 5;
+      const boom = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(18, 2.2, 2.2)), craneMat);
+      boom.position.set(0, 26, 0);
+      const tipLight = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(1.2, 0.6, 1.2)),
+        beaconEmissive
+      );
+      tipLight.position.set(0, 27.5, 0);
+      gantry.add(legL, legR, boom, tipLight);
+      group.add(gantry);
+    }
+  } else {
+    // IRON FOUNDRY (Map 1)
+    const centerH = 2.4;
+    addSolidBox(0, centerH / 2, 0, 10.0, centerH, 10.0, steelMat, true);
+    const centerTrim = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(10.3, 0.16, 10.3)), hazardMat);
+    centerTrim.position.set(0, centerH - 0.08, 0);
+    group.add(centerTrim);
+
+    addRamp(-8.5, 0, 0, 4.2, 7.0, centerH, '+x');
+    addRamp(8.5, 0, 0, 4.2, 7.0, centerH, '-x');
+    addCompositeCrate(-2.8, centerH, -2.8, 1.4);
+    addCompositeCrate(2.8, centerH, 2.8, 1.4);
+
+    const flankH = 3.0;
+    addSolidBox(0, flankH / 2, -23, 14.0, flankH, 6.5, steelMat, true);
+    addRamp(-10.5, 0, -23, 3.6, 7.0, flankH, '+x');
+    addRamp(10.5, 0, -23, 3.6, 7.0, flankH, '-x');
+    addCoverBarrier(0, flankH, -20.4, 5.2, 0.65, 1.15);
+
+    addSolidBox(0, flankH / 2, 23, 14.0, flankH, 6.5, steelMat, true);
+    addRamp(-10.5, 0, 23, 3.6, 7.0, flankH, '+x');
+    addRamp(10.5, 0, 23, 3.6, 7.0, flankH, '-x');
+    addCoverBarrier(0, flankH, 20.4, 5.2, 0.65, 1.15);
+
+    addCoverBarrier(-18, 0, -7, 1.1, 4.8, 1.45);
+    addCoverBarrier(-18, 0, 7, 1.1, 4.8, 1.45);
+    addCoverBarrier(18, 0, -7, 1.1, 4.8, 1.45);
+    addCoverBarrier(18, 0, 7, 1.1, 4.8, 1.45);
+
+    addCoverBarrier(-7.5, 0, -11.5, 4.2, 1.0, 1.35);
+    addCoverBarrier(7.5, 0, 11.5, 4.2, 1.0, 1.35);
+    addCoverBarrier(7.5, 0, -11.5, 4.2, 1.0, 1.35);
+    addCoverBarrier(-7.5, 0, 11.5, 4.2, 1.0, 1.35);
+
+    addCompositeCrate(-24, 0, -17, 2.2);
+    addCompositeCrate(-21.6, 0, -17.4, 1.6);
+    addCompositeCrate(-24, 2.2, -17, 1.4);
+
+    addCompositeCrate(24, 0, 17, 2.2);
+    addCompositeCrate(21.6, 0, 17.4, 1.6);
+    addCompositeCrate(24, 2.2, 17, 1.4);
+
+    addCompositeCrate(-24, 0, 17, 2.0);
+    addCompositeCrate(24, 0, -17, 2.0);
+
+    const pillarPositions = [
+      [-14, -14],
+      [14, -14],
+      [-14, 14],
+      [14, 14],
+    ];
+    for (const [px, pz] of pillarPositions) {
+      addSolidBox(px, 3.2, pz, 2.4, 6.4, 2.4, darkMetalMat, true);
+      const band = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.55, 0.28, 2.55)), hazardMat);
+      band.position.set(px, 1.4, pz);
+      group.add(band);
+    }
+
+    const skylineGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
+    const skylineMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x161b24,
+        roughness: 0.9,
+        metalness: 0.2,
+      })
+    );
+    const towerCount = 28;
+    const skylineMesh = new THREE.InstancedMesh(skylineGeo, skylineMat, towerCount);
+    const skylineTrimMesh = new THREE.InstancedMesh(skylineGeo, cyanEmissive, towerCount);
+    const dummy = new THREE.Object3D();
+    const trimDummy = new THREE.Object3D();
+    for (let i = 0; i < towerCount; i++) {
+      const angle = (i / towerCount) * Math.PI * 2;
+      const dist = 54 + (i % 3) * 10;
+      const h = 16 + ((i * 17) % 28);
+      const w = 6 + ((i * 7) % 8);
+      const tx = Math.cos(angle) * dist;
+      const tz = Math.sin(angle) * dist;
+      dummy.position.set(tx, h / 2, tz);
+      dummy.scale.set(w, h, w);
+      dummy.rotation.y = angle;
+      dummy.updateMatrix();
+      skylineMesh.setMatrixAt(i, dummy.matrix);
+
+      trimDummy.position.set(tx, h - 1.6, tz);
+      trimDummy.scale.set(w * 1.02, 0.35, w * 1.02);
+      trimDummy.rotation.y = angle;
+      trimDummy.updateMatrix();
+      skylineTrimMesh.setMatrixAt(i, trimDummy.matrix);
+    }
+    skylineMesh.instanceMatrix.needsUpdate = true;
+    skylineMesh.computeBoundingSphere();
+    skylineTrimMesh.instanceMatrix.needsUpdate = true;
+    skylineTrimMesh.computeBoundingSphere();
+    group.add(skylineMesh, skylineTrimMesh);
   }
 
-  // 5. Distant Skyline Silhouettes outside arena walls (atmosphere & depth)
-  const skylineGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
-  const skylineMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x161b24,
-      roughness: 0.9,
-      metalness: 0.2,
-    })
-  );
-  const towerCount = 28;
-  const skylineMesh = new THREE.InstancedMesh(skylineGeo, skylineMat, towerCount);
-  const skylineTrimMesh = new THREE.InstancedMesh(skylineGeo, cyanEmissive, towerCount);
-  const dummy = new THREE.Object3D();
-  const trimDummy = new THREE.Object3D();
-  for (let i = 0; i < towerCount; i++) {
-    const angle = (i / towerCount) * Math.PI * 2;
-    const dist = 54 + (i % 3) * 10;
-    const h = 16 + ((i * 17) % 28);
-    const w = 6 + ((i * 7) % 8);
-    const tx = Math.cos(angle) * dist;
-    const tz = Math.sin(angle) * dist;
-    dummy.position.set(tx, h / 2, tz);
-    dummy.scale.set(w, h, w);
-    dummy.rotation.y = angle;
-    dummy.updateMatrix();
-    skylineMesh.setMatrixAt(i, dummy.matrix);
-
-    trimDummy.position.set(tx, h - 1.6, tz);
-    trimDummy.scale.set(w * 1.02, 0.35, w * 1.02);
-    trimDummy.rotation.y = angle;
-    trimDummy.updateMatrix();
-    skylineTrimMesh.setMatrixAt(i, trimDummy.matrix);
-  }
-  skylineMesh.instanceMatrix.needsUpdate = true;
-  skylineMesh.computeBoundingSphere();
-  skylineTrimMesh.instanceMatrix.needsUpdate = true;
-  skylineTrimMesh.computeBoundingSphere();
-  group.add(skylineMesh, skylineTrimMesh);
-
-  // Enemy perimeter spawn points (safe open zones away from center start)
-  const spawnPoints = [
-    new THREE.Vector3(-28, 0, -28),
-    new THREE.Vector3(28, 0, -28),
-    new THREE.Vector3(-28, 0, 28),
-    new THREE.Vector3(28, 0, 28),
-    new THREE.Vector3(-28, 0, 0),
-    new THREE.Vector3(28, 0, 0),
-    new THREE.Vector3(0, 0, -29),
-    new THREE.Vector3(0, 0, 29),
-    new THREE.Vector3(-20, 0, -28),
-    new THREE.Vector3(20, 0, 28),
-  ];
+  const spawnPoints = layout.enemySpawns.map((s) => new THREE.Vector3(s.x, s.y, s.z));
 
   return {
+    mapId,
     group,
     boxes,
     ramps,

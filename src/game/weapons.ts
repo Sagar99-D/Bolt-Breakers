@@ -21,6 +21,9 @@ interface WeaponMaterials {
   brass: THREE.MeshStandardMaterial;
   shellRed: THREE.MeshStandardMaterial;
   opticCyan: THREE.MeshStandardMaterial;
+  opticRed: THREE.MeshStandardMaterial;
+  opticRedHalo: THREE.MeshBasicMaterial;
+  hollowTubeMat: THREE.MeshStandardMaterial;
   accentAmber: THREE.MeshStandardMaterial;
   opticGlass: THREE.MeshPhysicalMaterial;
   gloveMat: THREE.MeshStandardMaterial;
@@ -146,6 +149,31 @@ export class WeaponViewModelManager {
         roughness: 0.15,
       })
     );
+    const opticRed = this.trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xff2a2a,
+        emissive: 0xff1111,
+        emissiveIntensity: 3.6,
+        roughness: 0.1,
+      })
+    );
+    const opticRedHalo = this.trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xff3b30,
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      })
+    );
+    const hollowTubeMat = this.trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x141820,
+        roughness: 0.28,
+        metalness: 0.92,
+        side: THREE.DoubleSide,
+      })
+    );
     const accentAmber = this.trackMat(
       new THREE.MeshStandardMaterial({
         color: 0xf59e0b,
@@ -156,14 +184,15 @@ export class WeaponViewModelManager {
     );
     const opticGlass = this.trackMat(
       new THREE.MeshPhysicalMaterial({
-        color: 0x7dd3fc,
+        color: 0xa5d8ff,
         roughness: 0.06,
         metalness: 0.05,
         clearcoat: 1.0,
         clearcoatRoughness: 0.06,
         transparent: true,
-        opacity: 0.28,
+        opacity: 0.16,
         depthWrite: false,
+        side: THREE.DoubleSide,
       })
     );
     const gloveMat = this.trackMat(
@@ -225,6 +254,9 @@ export class WeaponViewModelManager {
       brass,
       shellRed,
       opticCyan,
+      opticRed,
+      opticRedHalo,
+      hollowTubeMat,
       accentAmber,
       opticGlass,
       gloveMat,
@@ -300,6 +332,167 @@ export class WeaponViewModelManager {
       tooth.position.set(0, yTop + 0.004, z);
       parent.add(tooth);
     }
+  }
+
+  /**
+   * Builds a see-through glowing red-dot optic and returns the local Y center of the dot.
+   */
+  private addRedDotOptic(
+    parent: THREE.Group,
+    yMount: number,
+    zPos: number,
+    style: 'micro' | 'reflex' | 'tube'
+  ): number {
+    const m = this.mats;
+
+    if (style === 'micro') {
+      // Compact slide-mounted RMR-style mini reflex sight
+      const base = new THREE.Mesh(
+        this.trackGeo(new THREE.BoxGeometry(0.032, 0.006, 0.044)),
+        m.darkSteel
+      );
+      base.position.set(0, yMount + 0.003, zPos);
+      parent.add(base);
+
+      const dotY = yMount + 0.017;
+      const postL = new THREE.Mesh(
+        this.trackGeo(new THREE.BoxGeometry(0.0035, 0.022, 0.03)),
+        m.gunmetal
+      );
+      postL.position.set(-0.0155, dotY, zPos);
+      const postR = postL.clone();
+      postR.position.x = 0.0155;
+      const topBar = new THREE.Mesh(
+        this.trackGeo(new THREE.BoxGeometry(0.0345, 0.0032, 0.03)),
+        m.gunmetal
+      );
+      topBar.position.set(0, dotY + 0.0115, zPos);
+      parent.add(postL, postR, topBar);
+
+      const glass = new THREE.Mesh(
+        this.trackGeo(new THREE.PlaneGeometry(0.027, 0.02)),
+        m.opticGlass
+      );
+      glass.position.set(0, dotY, zPos);
+      parent.add(glass);
+
+      const dot = new THREE.Mesh(
+        this.trackGeo(new THREE.SphereGeometry(0.00135, 8, 8)),
+        m.opticRed
+      );
+      dot.position.set(0, dotY, zPos - 0.002);
+      const halo = new THREE.Mesh(
+        this.trackGeo(new THREE.RingGeometry(0.0018, 0.0029, 16)),
+        m.opticRedHalo
+      );
+      halo.position.set(0, dotY, zPos - 0.002);
+      parent.add(dot, halo);
+
+      return dotY;
+    }
+
+    if (style === 'reflex') {
+      // Wide open-frame tactical reflex red-dot optic
+      const base = new THREE.Mesh(
+        this.trackGeo(new THREE.BoxGeometry(0.042, 0.012, 0.078)),
+        m.darkSteel
+      );
+      base.position.set(0, yMount + 0.006, zPos);
+      parent.add(base);
+
+      const dotY = yMount + 0.025;
+      const hoodL = new THREE.Mesh(
+        this.trackGeo(new THREE.BoxGeometry(0.0045, 0.028, 0.062)),
+        m.gunmetal
+      );
+      hoodL.position.set(-0.0215, dotY, zPos);
+      const hoodR = hoodL.clone();
+      hoodR.position.x = 0.0215;
+      const hoodTop = new THREE.Mesh(
+        this.trackGeo(new THREE.BoxGeometry(0.0475, 0.0045, 0.062)),
+        m.gunmetal
+      );
+      hoodTop.position.set(0, dotY + 0.0155, zPos);
+      parent.add(hoodL, hoodR, hoodTop);
+
+      const glass = new THREE.Mesh(
+        this.trackGeo(new THREE.PlaneGeometry(0.038, 0.026)),
+        m.opticGlass
+      );
+      glass.position.set(0, dotY, zPos);
+      parent.add(glass);
+
+      const dot = new THREE.Mesh(
+        this.trackGeo(new THREE.SphereGeometry(0.0015, 8, 8)),
+        m.opticRed
+      );
+      dot.position.set(0, dotY, zPos - 0.002);
+      const halo = new THREE.Mesh(
+        this.trackGeo(new THREE.RingGeometry(0.0021, 0.0032, 16)),
+        m.opticRedHalo
+      );
+      halo.position.set(0, dotY, zPos - 0.002);
+      const outerRing = new THREE.Mesh(
+        this.trackGeo(new THREE.RingGeometry(0.0082, 0.0091, 20)),
+        m.opticRedHalo
+      );
+      outerRing.position.set(0, dotY, zPos - 0.002);
+      parent.add(dot, halo, outerRing);
+
+      return dotY;
+    }
+
+    // 'tube': Rugged open-ended see-through circular red-dot optic
+    const riser = new THREE.Mesh(
+      this.trackGeo(new THREE.BoxGeometry(0.03, 0.014, 0.056)),
+      m.darkSteel
+    );
+    riser.position.set(0, yMount + 0.007, zPos);
+    parent.add(riser);
+
+    const dotY = yMount + 0.031;
+    const tube = new THREE.Mesh(
+      this.trackGeo(new THREE.CylinderGeometry(0.021, 0.021, 0.072, 20, 1, true)),
+      m.hollowTubeMat
+    );
+    tube.rotation.x = Math.PI / 2;
+    tube.position.set(0, dotY, zPos);
+    parent.add(tube);
+
+    const bezelGeo = this.trackGeo(new THREE.TorusGeometry(0.0205, 0.003, 8, 22));
+    const bezelFront = new THREE.Mesh(bezelGeo, m.gunmetal);
+    bezelFront.position.set(0, dotY, zPos - 0.035);
+    const bezelRear = new THREE.Mesh(bezelGeo, m.gunmetal);
+    bezelRear.position.set(0, dotY, zPos + 0.035);
+    parent.add(bezelFront, bezelRear);
+
+    const turretTop = new THREE.Mesh(
+      this.trackGeo(new THREE.CylinderGeometry(0.006, 0.006, 0.008, 10)),
+      m.brushedAlloy
+    );
+    turretTop.position.set(0, dotY + 0.023, zPos);
+    parent.add(turretTop);
+
+    const lens = new THREE.Mesh(
+      this.trackGeo(new THREE.CircleGeometry(0.019, 20)),
+      m.opticGlass
+    );
+    lens.position.set(0, dotY, zPos);
+    parent.add(lens);
+
+    const dot = new THREE.Mesh(
+      this.trackGeo(new THREE.SphereGeometry(0.0016, 8, 8)),
+      m.opticRed
+    );
+    dot.position.set(0, dotY, zPos - 0.002);
+    const halo = new THREE.Mesh(
+      this.trackGeo(new THREE.RingGeometry(0.0022, 0.0034, 16)),
+      m.opticRedHalo
+    );
+    halo.position.set(0, dotY, zPos - 0.002);
+    parent.add(dot, halo);
+
+    return dotY;
   }
 
   private addMuzzleFlash(
@@ -572,24 +765,20 @@ export class WeaponViewModelManager {
     chamber.position.set(0.006, 0.018, -0.03);
     slideGroup.add(chamber);
 
-    // Tritium 3-dot tactical iron sights
-    const rearSightL = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.009, 0.011, 0.014)), m.darkSteel);
-    rearSightL.position.set(-0.01, 0.027, 0.064);
+    // Backup iron sights + slide-mounted micro red-dot reflex optic
+    const rearSightL = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.006, 0.007, 0.012)), m.darkSteel);
+    rearSightL.position.set(-0.014, 0.024, 0.072);
     const rearSightR = rearSightL.clone();
-    rearSightR.position.x = 0.01;
+    rearSightR.position.x = 0.014;
     slideGroup.add(rearSightL, rearSightR);
 
-    const rearDotL = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.0035, 0.004, 0.003)), m.opticCyan);
-    rearDotL.position.set(-0.01, 0.028, 0.072);
-    const rearDotR = rearDotL.clone();
-    rearDotR.position.x = 0.01;
-    slideGroup.add(rearDotL, rearDotR);
-
-    const frontSight = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.005, 0.012, 0.012)), m.darkSteel);
-    frontSight.position.set(0, 0.027, -0.138);
-    const frontDot = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.004, 0.005, 0.004)), m.accentAmber);
-    frontDot.position.set(0, 0.029, -0.131);
+    const frontSight = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.0045, 0.008, 0.011)), m.darkSteel);
+    frontSight.position.set(0, 0.025, -0.138);
+    const frontDot = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.0035, 0.004, 0.0035)), m.accentAmber);
+    frontDot.position.set(0, 0.027, -0.132);
     slideGroup.add(frontSight, frontDot);
+
+    const pistolDotLocalY = this.addRedDotOptic(slideGroup, 0.021, 0.044, 'micro');
 
     slideGroup.position.set(0, 0.024, 0);
     root.add(slideGroup);
@@ -621,6 +810,8 @@ export class WeaponViewModelManager {
       0.88
     );
 
+    const pistolOpticY = 0.024 + pistolDotLocalY;
+
     return {
       root,
       muzzlePoint,
@@ -628,7 +819,7 @@ export class WeaponViewModelManager {
       slideOrBolt: slideGroup,
       slideRestZ: 0,
       hipPos: new THREE.Vector3(0.21, -0.2, -0.37),
-      adsPos: new THREE.Vector3(0, -0.118, -0.31),
+      adsPos: new THREE.Vector3(0, -pistolOpticY, -0.24),
     };
   }
 
@@ -656,13 +847,8 @@ export class WeaponViewModelManager {
 
     this.addPicatinnyRail(root, -0.11, 0.1, 0.045, 0.028);
 
-    // Ghost-ring rear sight
-    const ghostRing = new THREE.Mesh(
-      this.trackGeo(new THREE.TorusGeometry(0.011, 0.0028, 8, 16)),
-      m.darkSteel
-    );
-    ghostRing.position.set(0, 0.06, 0.095);
-    root.add(ghostRing);
+    // Tactical reflex red-dot optic on receiver rail
+    const shotgunOpticY = this.addRedDotOptic(root, 0.048, 0.01, 'reflex');
 
     // Ejection port + brass shell carrier
     const port = new THREE.Mesh(
@@ -813,7 +999,7 @@ export class WeaponViewModelManager {
       slideOrBolt: pumpGroup,
       slideRestZ: -0.3,
       hipPos: new THREE.Vector3(0.23, -0.21, -0.4),
-      adsPos: new THREE.Vector3(0, -0.125, -0.33),
+      adsPos: new THREE.Vector3(0, -shotgunOpticY, -0.25),
     };
   }
 
@@ -997,40 +1183,8 @@ export class WeaponViewModelManager {
     );
     root.add(stockBody);
 
-    // Holographic Optic Housing + Tinted Glass + Glowing Reticle
-    const holoBase = new THREE.Mesh(
-      this.trackGeo(new THREE.BoxGeometry(0.044, 0.016, 0.088)),
-      m.darkSteel
-    );
-    holoBase.position.set(0, 0.052, -0.02);
-    root.add(holoBase);
-
-    const holoHoodL = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.006, 0.034, 0.076)), m.gunmetal);
-    holoHoodL.position.set(-0.02, 0.076, -0.02);
-    const holoHoodR = holoHoodL.clone();
-    holoHoodR.position.x = 0.02;
-    const holoTop = new THREE.Mesh(this.trackGeo(new THREE.BoxGeometry(0.046, 0.006, 0.076)), m.gunmetal);
-    holoTop.position.set(0, 0.094, -0.02);
-    root.add(holoHoodL, holoHoodR, holoTop);
-
-    const holoGlass = new THREE.Mesh(
-      this.trackGeo(new THREE.PlaneGeometry(0.034, 0.03)),
-      m.opticGlass
-    );
-    holoGlass.position.set(0, 0.076, -0.02);
-    root.add(holoGlass);
-
-    const reticleRing = new THREE.Mesh(
-      this.trackGeo(new THREE.RingGeometry(0.0065, 0.008, 16)),
-      m.opticCyan
-    );
-    reticleRing.position.set(0, 0.076, -0.022);
-    const reticleDot = new THREE.Mesh(
-      this.trackGeo(new THREE.SphereGeometry(0.0018, 6, 6)),
-      m.opticCyan
-    );
-    reticleDot.position.set(0, 0.076, -0.022);
-    root.add(reticleRing, reticleDot);
+    // Reflex Red-Dot Optic Housing + Tinted Glass + Glowing Red Dot Reticle
+    const rifleOpticY = this.addRedDotOptic(root, 0.044, -0.02, 'reflex');
 
     // Gloved tactical hands
     root.add(this.buildArmRig(new THREE.Vector3(0, -0.075, 0.115), new THREE.Vector3(0.24, -0.25, 0.42), true, 0.022));
@@ -1049,7 +1203,7 @@ export class WeaponViewModelManager {
       slideOrBolt: boltCarrier,
       slideRestZ: -0.04,
       hipPos: new THREE.Vector3(0.23, -0.21, -0.43),
-      adsPos: new THREE.Vector3(0, -0.132, -0.32),
+      adsPos: new THREE.Vector3(0, -rifleOpticY, -0.24),
     };
   }
 
@@ -1083,17 +1237,8 @@ export class WeaponViewModelManager {
     root.add(feedCover);
     this.addPicatinnyRail(root, -0.08, 0.12, 0.067, 0.028);
 
-    // Compact rugged optic
-    const opticBody = new THREE.Mesh(
-      this.trackGeo(new THREE.CylinderGeometry(0.019, 0.019, 0.075, 14)),
-      m.darkSteel
-    );
-    opticBody.rotation.x = Math.PI / 2;
-    opticBody.position.set(0, 0.09, 0.02);
-    root.add(opticBody);
-    const opticDot = new THREE.Mesh(this.trackGeo(new THREE.SphereGeometry(0.0022, 6, 6)), m.opticCyan);
-    opticDot.position.set(0, 0.09, 0.02);
-    root.add(opticDot);
+    // See-through cylindrical tactical red-dot optic
+    const lmgOpticY = this.addRedDotOptic(root, 0.07, 0.02, 'tube');
 
     // Perforated Barrel Shroud + Heavy Fluted Barrel + Flash Suppressor
     const shroud = new THREE.Mesh(
@@ -1238,7 +1383,7 @@ export class WeaponViewModelManager {
       slideOrBolt: boltHandle,
       slideRestZ: -0.02,
       hipPos: new THREE.Vector3(0.25, -0.24, -0.45),
-      adsPos: new THREE.Vector3(0, -0.146, -0.34),
+      adsPos: new THREE.Vector3(0, -lmgOpticY, -0.25),
     };
   }
 
@@ -1516,15 +1661,16 @@ export class WeaponViewModelManager {
     const pos = rig.root.position;
     pos.lerpVectors(rig.hipPos, rig.adsPos, this.adsAlpha);
 
-    const swayScale = 1 - this.adsAlpha * 0.75;
+    const swayScale = 1 - this.adsAlpha * 0.94;
+    const adsRecoilScale = 1 - this.adsAlpha * 0.35;
     pos.x += bobX * 0.42 * swayScale;
     pos.y += bobY * 0.42 * swayScale - this.switchOffset - this.reloadAnim * 0.14;
-    pos.z += this.recoilZ;
+    pos.z += this.recoilZ * adsRecoilScale;
 
     const sprintRotY = isSprinting && !isAiming && !isReloading ? 0.35 : 0;
     const sprintRotX = isSprinting && !isAiming && !isReloading ? -0.18 : 0;
 
-    rig.root.rotation.x = this.recoilRotX - this.reloadAnim * 0.55 + sprintRotX;
+    rig.root.rotation.x = this.recoilRotX * adsRecoilScale - this.reloadAnim * 0.55 + sprintRotX;
     rig.root.rotation.y = THREE.MathUtils.damp(rig.root.rotation.y, sprintRotY, 12, dt);
     rig.root.rotation.z = -this.reloadAnim * 0.32;
 

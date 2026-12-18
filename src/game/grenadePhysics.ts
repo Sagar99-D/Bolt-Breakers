@@ -1,5 +1,7 @@
-import { ARENA_HALF_SIZE, ARENA_RAMPS, ARENA_WALL_BOXES, raycastSolidBoxes } from './arenaLayout.ts';
+import { getMapLayout, raycastSolidBoxes } from './arenaLayout.ts';
+import type { SolidRamp } from './arenaLayout.ts';
 import { GRENADE_SPEC } from './types.ts';
+import type { MapId } from './types.ts';
 
 export interface GrenadePhysicsBody {
   x: number;
@@ -14,10 +16,10 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function getRampHeightAt(x: number, z: number, curY: number): number {
+function getRampHeightAt(x: number, z: number, curY: number, ramps: SolidRamp[]): number {
   let bestY = 0;
-  for (let i = 0; i < ARENA_RAMPS.length; i++) {
-    const ramp = ARENA_RAMPS[i];
+  for (let i = 0; i < ramps.length; i++) {
+    const ramp = ramps[i];
     if (x >= ramp.minX && x <= ramp.maxX && z >= ramp.minZ && z <= ramp.maxZ) {
       let t = 0;
       if (ramp.climbDir === '+x') t = (x - ramp.minX) / (ramp.maxX - ramp.minX);
@@ -37,7 +39,12 @@ function getRampHeightAt(x: number, z: number, curY: number): number {
  * Advances a grenade body by `dt` seconds with solid arena collision & restitution bounces.
  * Returns bounce intensity (0 if no audible bounce, >0 if bounced).
  */
-export function stepGrenadePhysics(body: GrenadePhysicsBody, dt: number): number {
+export function stepGrenadePhysics(
+  body: GrenadePhysicsBody,
+  dt: number,
+  mapId: MapId = 'foundry'
+): number {
+  const layout = getMapLayout(mapId);
   const r = GRENADE_SPEC.ballRadius;
   const rest = GRENADE_SPEC.bounceRestitution;
   const substeps = dt > 0.02 ? 2 : 1;
@@ -51,7 +58,7 @@ export function stepGrenadePhysics(body: GrenadePhysicsBody, dt: number): number
     body.z += body.vz * subDt;
 
     // Ground & ramp bounce
-    const floorY = getRampHeightAt(body.x, body.z, body.y);
+    const floorY = getRampHeightAt(body.x, body.z, body.y, layout.ramps);
     if (body.y - r < floorY) {
       body.y = floorY + r;
       if (body.vy < 0) {
@@ -64,8 +71,8 @@ export function stepGrenadePhysics(body: GrenadePhysicsBody, dt: number): number
     }
 
     // Arena wall boxes (sphere vs AABB)
-    for (let i = 0; i < ARENA_WALL_BOXES.length; i++) {
-      const box = ARENA_WALL_BOXES[i];
+    for (let i = 0; i < layout.boxes.length; i++) {
+      const box = layout.boxes[i];
       const cx = clamp(body.x, box.minX, box.maxX);
       const cy = clamp(body.y, box.minY, box.maxY);
       const cz = clamp(body.z, box.minZ, box.maxZ);
@@ -126,7 +133,7 @@ export function stepGrenadePhysics(body: GrenadePhysicsBody, dt: number): number
     }
 
     // Perimeter safety clamp
-    const bound = ARENA_HALF_SIZE - r;
+    const bound = layout.halfSize - r;
     if (body.x < -bound) {
       body.x = -bound;
       if (body.vx < 0) {
@@ -167,8 +174,10 @@ export function computeGrenadeSplashDamage(
   gz: number,
   tx: number,
   ty: number,
-  tz: number
+  tz: number,
+  mapId: MapId = 'foundry'
 ): number {
+  const layout = getMapLayout(mapId);
   const dx = tx - gx;
   const dy = ty - gy;
   const dz = tz - gz;
@@ -183,7 +192,16 @@ export function computeGrenadeSplashDamage(
     const rdy = ty - oy;
     const rdz = tz - oz;
     const rDist = Math.hypot(rdx, rdy, rdz) || 0.001;
-    const wallDist = raycastSolidBoxes(ox, oy, oz, rdx / rDist, rdy / rDist, rdz / rDist, rDist);
+    const wallDist = raycastSolidBoxes(
+      ox,
+      oy,
+      oz,
+      rdx / rDist,
+      rdy / rDist,
+      rdz / rDist,
+      rDist,
+      layout.boxes
+    );
     if (wallDist < rDist - 0.35) {
       return 0;
     }
